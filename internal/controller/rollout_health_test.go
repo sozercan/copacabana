@@ -6,9 +6,14 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
 )
@@ -151,7 +156,7 @@ func TestSoakToleratesScaling(t *testing.T) {
 
 func TestSoakFailsOnContainerRestarts(t *testing.T) {
 	r, ro := soaking(t, 3, 2, 1)
-	if failed, err := r.soakCheck(context.Background(), ro); err != nil || !strings.Contains(failed, "restarted during soak") {
+	if failed, err := r.soakCheck(context.Background(), ro); err != nil || !strings.Contains(failed, "restarted after the patch") {
 		t.Fatalf("got %q, %v", failed, err)
 	}
 }
@@ -160,7 +165,7 @@ func TestSoakFailsOnContainerRestarts(t *testing.T) {
 func TestLeftoverBackOutHoldsNewRollout(t *testing.T) {
 	ctx := context.Background()
 	d := optedIn("web", "u1")
-	r := newRolloutReconciler(t, d, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team", Labels: map[string]string{v1alpha1.LabelApproval: "automatic"}}})
+	r := newRolloutReconciler(t, d)
 	ro := rollout()
 	step := func(value string) {
 		t.Helper()
@@ -227,5 +232,167 @@ func TestReserveRestartSharedDeployment(t *testing.T) {
 		if ok, err := r.reserveRestart(ctx, tc.ro, "u1"); err != nil || ok != tc.want {
 			t.Errorf("reserve for %s = %v, %v; want %v", tc.ro.Name, ok, err, tc.want)
 		}
+	}
+}
+
+// admit makes dry-run pod creates return image, or err.
+func admit(r *RolloutReconciler, image string, err error) {
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, o client.Object, _ ...client.CreateOption) error {
+			if pod, ok := o.(*corev1.Pod); ok {
+				pod.Spec.Containers[0].Image = image
+			}
+			return err
+		},
+	})
+}
+
+func swapList(entries ...v1alpha1.SwapEntry) *v1alpha1.SwapList {
+	return &v1alpha1.SwapList{ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.SwapListName, Namespace: "team"}, Spec: v1alpha1.SwapListSpec{Entries: entries}}
+}
+
+// A namespace that opts out mid-rollout pauses it and frees its restart slots; opting in again starts it over.
+func TestOptedOutNamespacePausesRollout(t *testing.T) {
+	ctx := context.Background()
+	r, ro := soaking(t, 2, 2, 0)
+	ns := team()
+	delete(ns.Labels, v1alpha1.LabelNamespaceOptIn)
+	if err := r.Update(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []v1alpha1.RolloutPhase{v1alpha1.RolloutRestarting, v1alpha1.RolloutRollingBack} {
+		ro.Status.Phase, ro.Status.Workloads[0].Phase = phase, v1alpha1.WorkloadRestarting
+		if _, err := r.step(ctx, ro); err != nil {
+			t.Fatal(err)
+		}
+		want := v1alpha1.RolloutSelecting
+		if phase == v1alpha1.RolloutRollingBack {
+			want = phase
+		}
+		if ro.Status.Phase != want || ro.Status.Workloads[0].Phase != v1alpha1.WorkloadPending {
+			t.Errorf("from %s: phase %s, workload %s", phase, ro.Status.Phase, ro.Status.Workloads[0].Phase)
+		}
+	}
+}
+
+// A policy that keeps rejecting the candidate ends in recovery, not an endless retry.
+func TestSelectingRecoversWhenAdmissionRejects(t *testing.T) {
+	ctx := context.Background()
+	r := newRolloutReconciler(t, swapList(v1alpha1.SwapEntry{Source: src, Fallback: pinnedSrc, Rollout: "ro", Selected: &v1alpha1.PatchRef{Digest: candidateDigest}}))
+	admit(r, "", apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "probe", nil))
+	ro := rollout()
+	for _, tc := range []struct {
+		since time.Duration
+		want  v1alpha1.RolloutPhase
+	}{{0, v1alpha1.RolloutSelecting}, {2 * time.Minute, v1alpha1.RolloutRollingBack}} {
+		ro.Status.Phase, ro.Status.PhaseSince = v1alpha1.RolloutSelecting, ptr.To(metav1.NewTime(time.Now().Add(-tc.since)))
+		if _, err := r.step(ctx, ro); err != nil {
+			t.Fatal(err)
+		}
+		if ro.Status.Phase != tc.want || !strings.Contains(ro.Status.Message, "rejected") {
+			t.Errorf("after %s: %s (%s)", tc.since, ro.Status.Phase, ro.Status.Message)
+		}
+	}
+}
+
+// Rollouts that share a Deployment select one at a time; a soaking one doesn't hold others up.
+func TestSelectWaitsForSharedDeployment(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		phase v1alpha1.RolloutPhase
+		uid   string
+		want  string
+	}{
+		{v1alpha1.RolloutRestarting, "u1", "other"},
+		{v1alpha1.RolloutRollingBack, "u1", "other"},
+		{v1alpha1.RolloutSoaking, "u1", ""},
+		{v1alpha1.RolloutRestarting, "u2", ""},
+	} {
+		other := rollout()
+		other.Name, other.Status.Phase = "other", tc.phase
+		other.Status.Workloads = []v1alpha1.RolloutWorkload{{UID: tc.uid, Phase: v1alpha1.WorkloadRestarting}}
+		r := newRolloutReconciler(t, other, swapList(v1alpha1.SwapEntry{Source: "index.docker.io/library/redis:7.2.3", Rollout: "other"}))
+		ro := rollout()
+		ro.Status.Workloads = []v1alpha1.RolloutWorkload{{UID: "u1", Phase: v1alpha1.WorkloadPending}}
+		blocker, err := r.selectCandidate(ctx, ro)
+		if err != nil || blocker != tc.want {
+			t.Errorf("%s on %s: blocker %q, %v; want %q", tc.phase, tc.uid, blocker, err, tc.want)
+		}
+		if selected, _ := r.candidateSelected(ctx, ro); selected != (tc.want == "") {
+			t.Errorf("%s on %s: selected = %v", tc.phase, tc.uid, selected)
+		}
+	}
+}
+
+// An early workload that starts crashing fails the rollout while later ones still wait to be restarted.
+func TestRestartingRechecksHealthyWorkloads(t *testing.T) {
+	r, ro := soaking(t, 2, 2, 1)
+	ro.Status.Phase = v1alpha1.RolloutRestarting
+	if _, err := r.step(context.Background(), ro); err != nil {
+		t.Fatal(err)
+	}
+	if ro.Status.Phase != v1alpha1.RolloutRollingBack {
+		t.Fatalf("phase %s (%s)", ro.Status.Phase, ro.Status.Message)
+	}
+}
+
+// Recovery doesn't restart anything until admission applies the restored mapping, for a limited time.
+func TestRecoveryWaitsForAdmission(t *testing.T) {
+	ctx := context.Background()
+	r := newRolloutReconciler(t)
+	ro := rollout()
+	ro.Spec.Candidate.Ref = wantRef
+	ro.Status.Workloads = []v1alpha1.RolloutWorkload{{UID: "u1", Phase: v1alpha1.WorkloadPending}}
+	want := target{ref: pinnedSrc}
+	for _, tc := range []struct {
+		admitted string
+		since    time.Duration
+		ready    bool
+	}{{wantRef, 0, false}, {pinnedSrc, 0, true}, {wantRef, 2 * time.Minute, true}} {
+		admit(r, tc.admitted, nil)
+		ro.Status.PhaseSince = ptr.To(metav1.NewTime(time.Now().Add(-tc.since)))
+		if ready, err := r.recoveryReady(ctx, ro, want); err != nil || ready != tc.ready {
+			t.Errorf("admitted %s after %s: ready %v, %v", tc.admitted, tc.since, ready, err)
+		}
+	}
+}
+
+// Losing readiness restarts the healthy period, and keeps the container restart count from before.
+func TestHealthyPeriodStartsOver(t *testing.T) {
+	ctx := context.Background()
+	r, ro := soaking(t, 2, 1, 0)
+	want := target{ref: wantRef, digests: []string{candidateDigest}}
+	w := &ro.Status.Workloads[0]
+	w.Phase, w.RestartedAt = v1alpha1.WorkloadRestarting, time.Now().UTC().Format(time.RFC3339)
+	w.ReadySince = ptr.To(metav1.NewTime(time.Now().Add(-time.Hour)))
+	if _, failed, err := r.progress(ctx, ro, want); err != nil || failed != "" {
+		t.Fatal(failed, err)
+	}
+	if w.ReadySince != nil || w.RestartBaseline == nil || w.Phase != v1alpha1.WorkloadRestarting {
+		t.Fatalf("not ready: %+v", w)
+	}
+}
+
+// Workloads of every kind, created at any time, get the spelling they use into the SwapList of a finished rollout.
+func TestSucceededRolloutKeepsAliasesCurrent(t *testing.T) {
+	ctx := context.Background()
+	raw := "nginx:1.25.3@" + candidateDigest
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "team"}}
+	sts.Spec.Template.Labels = map[string]string{v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue}
+	sts.Spec.Template.Spec.Containers = []corev1.Container{{Name: "db", Image: raw}}
+	ro := rollout()
+	ro.Spec.Source = "index.docker.io/library/nginx@" + candidateDigest
+	ro.Status.Phase = v1alpha1.RolloutSucceeded
+	cand := ro.Spec.Candidate
+	r := newRolloutReconciler(t, sts, swapList(v1alpha1.SwapEntry{Source: ro.Spec.Source, Selected: &cand}))
+	if _, err := r.step(ctx, ro); err != nil {
+		t.Fatal(err)
+	}
+	sw, _, err := r.getSwapList(ctx, "team")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := sw.Spec.Images[raw]; !ok {
+		t.Fatalf("%q isn't in %v", raw, sw.Spec.Images)
 	}
 }

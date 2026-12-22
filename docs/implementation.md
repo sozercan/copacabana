@@ -301,7 +301,7 @@ Signature checks stay where they are today, in the cluster's existing image inte
 
 The rollout reconciler records each Deployment's UID and pod template hash before restarting it. If either changes during the rollout, a team deployed. The controller re-checks that workload and never reverts it. The hash leaves out the restart annotation, because another image's rollout can restart the same Deployment.
 
-A Deployment with several patched images is in several rollouts. They restart it one at a time, and each one checks only the containers that ask for its source, so a bad patch fails its own rollout. Recovery doesn't wait for the others.
+A Deployment with several patched images is in several rollouts. They select and restart one at a time, though the next one doesn't wait for a soak to end, and each one checks only the containers that ask for its source, so a bad patch fails its own rollout. Recovery doesn't wait for the others.
 
 During the soak, a restarting container or a wrong image fails the patch right away. Too few available replicas fails it only after the rollout deadline, since scaling up or moving pods between nodes causes that too. A rollout doesn't succeed while a workload is short of replicas.
 

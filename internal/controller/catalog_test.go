@@ -24,7 +24,9 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
@@ -169,6 +171,51 @@ func TestCatalogIgnoresRetaggedOlderPatch(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "1.25.3-alpine-3") {
 		t.Fatalf("want an error naming the re-tagged revision, got %v", err)
+	}
+}
+
+// A patch built for a tag also serves workloads that name the same source by digest, unless one exists for that name.
+func TestCatalogFindsPatchUnderAnotherName(t *testing.T) {
+	f := newCatalogFixture(t)
+	platforms := []v1alpha1.PlatformDigest{{Platform: "linux/amd64", Digest: catalogPlatformSrc}}
+	byDigest := func(digest string) (*v1alpha1.PatchRef, error) {
+		return f.cat.Latest(f.ctx, catalogSourceRepo, digest, catalogSourceRepo+"@"+digest, platforms)
+	}
+	f.publish(1)
+	want := f.publish(2)
+	if ref, err := byDigest(catalogSourceDigest); err != nil || ref == nil || ref.Digest != want {
+		t.Fatalf("by digest = %+v, %v; want %s", ref, err, want)
+	}
+	if ref, err := byDigest(catalogPlatformSrc); err != nil || ref != nil {
+		t.Fatalf("another source got %+v, %v", ref, err)
+	}
+}
+
+// Builds the cache doesn't show yet count toward the limit, and a source doesn't get a second one.
+func TestBuildLimitWithStaleCache(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	created := 0
+	c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme).Build(), interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return nil },
+		Create: func(_ context.Context, _ client.WithWatch, o client.Object, _ ...client.CreateOption) error {
+			created++
+			o.SetName(fmt.Sprintf("build-%d", created))
+			return nil
+		},
+	})
+	r := &SourceImageReconciler{Client: c, Config: &Config{MaxConcurrentBuilds: 2}, Recorder: events.NewFakeRecorder(100)}
+	for i, want := range []bool{true, true, true, false} { // a, a again, b, then c over the limit
+		si := &v1alpha1.SourceImage{ObjectMeta: metav1.ObjectMeta{Name: []string{"a", "a", "b", "c"}[i]}}
+		si.Status.References = []string{catalogReference}
+		if building, err := r.schedule(context.Background(), si, nil); err != nil || building != want {
+			t.Errorf("%s: building %v, %v; want %v", si.Name, building, err, want)
+		}
+	}
+	if created != 2 {
+		t.Errorf("created %d builds, want 2", created)
 	}
 }
 

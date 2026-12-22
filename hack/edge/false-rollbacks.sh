@@ -7,6 +7,8 @@
 #   t-soak      scaled up during the soak onto a pod that takes a while to become ready, then to zero
 #   t-unready   pods stop being ready during the soak and stay that way: still rolled back
 #   t-digest    a back-out where the workload names the source by digest
+#   t-pss       a namespace that enforces the restricted Pod Security level
+#   t-optout    the namespace opts out during the soak: paused, then finishes after opting in again
 #   t-leftover  copa.sh/fail-rollout=true set before the rollout: held, then resumes once it's removed
 set -euo pipefail
 K="kubectl --context ${KCTX:-kind-copa}"
@@ -62,7 +64,8 @@ $3
 YAML
 }
 
-for n in t-pair t-names t-soak t-unready t-digest t-leftover; do ns $n; done
+for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-leftover; do ns $n; done
+$K label namespace t-pss pod-security.kubernetes.io/enforce=restricted >/dev/null
 deploy t-pair 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}
       - {name: cache, image: '$REDIS', readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 3}}"
 deploy t-names 2 "      - {name: my-app, image: '$NGINX', readinessProbe: $NGINX_PROBE}
@@ -71,6 +74,12 @@ deploy t-names 2 "      - {name: my-app, image: '$NGINX', readinessProbe: $NGINX
 deploy t-soak 2 "      - {name: web, image: '$NGINX', readinessProbe: {httpGet: {path: /, port: 80}, initialDelaySeconds: 25, periodSeconds: 3}}"
 deploy t-unready 2 "      - {name: web, image: '$NGINX', readinessProbe: {httpGet: {path: /index.html, port: 80}, periodSeconds: 3, failureThreshold: 1}}"
 deploy t-digest 2 "      - {name: web, image: 'kind-registry:5000/library/nginx@$NGINX_DIGEST', readinessProbe: $NGINX_PROBE}"
+deploy t-pss 1 "      - name: cache
+        image: '$REDIS'
+        args: [--save, '', --dir, /tmp]
+        readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 3}
+        securityContext: {runAsUser: 999, runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}"
+deploy t-optout 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
 deploy t-leftover 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}" "copa.sh/fail-rollout: 'true'"
 
 # The leftover back-out holds the rollout; removing it lets the same rollout go ahead.
@@ -80,7 +89,7 @@ result "leftover back-out holds a new rollout" AwaitingApproval "$(phases t-left
 describe t-leftover
 $K -n t-leftover annotate deploy web copa.sh/fail-rollout- >/dev/null
 
-# These two act as soon as their own rollout soaks, so they don't wait for each other.
+# These act as soon as their own rollout soaks, so they don't wait for each other.
 scale_during_soak() {
   wait_for 900 "phases t-soak | grep -qE 'Soaking|$DONE'" || true
   $K -n t-soak scale deploy web --replicas=4 >/dev/null
@@ -96,19 +105,30 @@ break_readiness_during_soak() {
     $K -n t-unready exec "$p" -- rm /usr/share/nginx/html/index.html || true # nothing restarts
   done
 }
+opt_out_during_soak() {
+  wait_for 900 "phases t-optout | grep -qE 'Soaking|$DONE'" || true
+  $K label namespace t-optout copa.sh/patching- >/dev/null
+  sleep 25
+  $K -n t-optout get patchrollouts -o jsonpath='{.items[0].status.phase} {.items[0].status.message}' >"$TMP/optout"
+  $K label namespace t-optout copa.sh/patching=enabled >/dev/null
+}
 scale_during_soak & scale=$!
 break_readiness_during_soak & unready=$!
-wait $scale $unready
+opt_out_during_soak & optout=$!
+wait $scale $unready $optout
+result "namespace opted out during soak" "Selecting paused" "$(cut -d: -f1 "$TMP/optout")"
 result "scale-up during soak" Soaking "$(cat "$TMP/scaled")"
 result "t-unready was soaking when readiness broke" Soaking "$(cat "$TMP/broken")"
 
-for n in t-names t-soak t-leftover t-digest; do wait_for 900 "finished $n 1" || true; done
+for n in t-names t-soak t-leftover t-digest t-pss t-optout; do wait_for 900 "finished $n 1" || true; done
 wait_for 900 "finished t-pair 2" || true
 wait_for 900 "finished t-unready 1" || true
 result "two patched images in one pod" "Succeeded Succeeded" "$(phases t-pair)"; describe t-pair
 result "container name that ends another's" Succeeded "$(phases t-names)"; describe t-names
 result "scaled up, then to zero, during soak" Succeeded "$(phases t-soak)"; describe t-soak
 result "readiness lost for good during soak" RolledBack "$(phases t-unready)"; describe t-unready
+result "restricted Pod Security" Succeeded "$(phases t-pss)"; describe t-pss
+result "namespace opted in again" Succeeded "$(phases t-optout)"; describe t-optout
 result "leftover back-out removed" Succeeded "$(phases t-leftover)"; describe t-leftover
 
 $K -n t-digest annotate deploy web copa.sh/fail-rollout=true >/dev/null

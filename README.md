@@ -158,6 +158,8 @@ Scripts in `hack/edge/` (start with `setup.sh`) and the forged-patch tool in `ha
 | Back-out requested from a Deployment the rollout never tracked | Honored; that Deployment's admitted pods are restarted onto the restored image |
 | Two patched images in one Deployment | Restarted by one rollout at a time; each rollout checks only its own containers |
 | Scale up, or to zero, during the soak | Not a failure. Short of replicas for longer than `--rollout-deadline`: rolled back |
+| Namespace opts out during a rollout | Paused and its restart slots freed. Starts over after opting in again |
+| A policy rejects the candidate at selection | Previous mapping restored after a minute, `RolledBack` |
 | `copa.sh/fail-rollout=true` left over from an earlier back-out | Next rollout is held with a message, and continues once it's removed |
 | Back-out of a tag while a digest reference of the same source keeps its patch | Tag users get the pinned source; digest users keep the patch |
 | Tag moved to a new digest | New SourceImage, build and rollout; old SourceImage `Unused`; pods created in between get the last verified patch of the old digest |

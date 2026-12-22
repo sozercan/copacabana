@@ -22,6 +22,9 @@ type Catalog struct {
 	Config   *Config
 }
 
+// patchTag splits a patched tag into the source's name and the revision.
+var patchTag = regexp.MustCompile(`^(.+)-(\d+)$`)
+
 // Latest returns the highest-revision patch built from sourceDigest whose attestation verifies
 // and covers every required platform. It returns nil when there is none. A non-nil error with a non-nil
 // patch means newer revisions failed verification.
@@ -31,19 +34,32 @@ func (c *Catalog) Latest(ctx context.Context, sourceRepo, sourceDigest, referenc
 	if err != nil {
 		return nil, err
 	}
-	re := regexp.MustCompile("^" + regexp.QuoteMeta(TagBase(reference)) + `-(\d+)$`)
+	// Tags are named after the reference the patch was built for. The same source can be named another way here, by
+	// digest instead of tag, so patches under other names count too, but only when there's none under this one:
+	// revision numbers of different names can't be compared.
+	own := TagBase(reference)
 	type cand struct {
 		tag string
+		own bool
 		rev int
 	}
 	var cands []cand
 	for _, t := range tags {
-		if m := re.FindStringSubmatch(t); m != nil {
-			n, _ := strconv.Atoi(m[1])
-			cands = append(cands, cand{t, n})
+		if m := patchTag.FindStringSubmatch(t); m != nil {
+			n, _ := strconv.Atoi(m[2])
+			cands = append(cands, cand{t, m[1] == own, n})
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].rev > cands[j].rev })
+	sort.Slice(cands, func(i, j int) bool {
+		a, b := cands[i], cands[j]
+		if a.own != b.own {
+			return a.own
+		}
+		if a.rev != b.rev {
+			return a.rev > b.rev
+		}
+		return a.tag < b.tag
+	})
 
 	// A bad revision mustn't hide an older good one, so verification continues past failures. When an older
 	// revision verifies, it's returned along with an error naming the newer revisions that didn't: something

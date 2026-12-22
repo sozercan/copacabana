@@ -34,9 +34,16 @@ func newRolloutReconciler(t *testing.T, objs ...client.Object) *RolloutReconcile
 		t.Fatal(err)
 	}
 	return &RolloutReconciler{
-		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(),
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(objs, team())...).Build(),
 		Config: &Config{RequireSafeStrategy: true},
 	}
+}
+
+// team is the namespace every test rollout is in: opted in, with automatic approval.
+func team() *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team", Labels: map[string]string{
+		v1alpha1.LabelNamespaceOptIn: v1alpha1.OptInValue, v1alpha1.LabelApproval: "automatic",
+	}}}
 }
 
 func optedIn(name, uid string) *appsv1.Deployment {

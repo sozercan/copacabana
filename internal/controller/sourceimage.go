@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -42,6 +43,14 @@ type SourceImageReconciler struct {
 	Config   *Config
 	Catalog  *Catalog
 	Recorder events.EventRecorder
+
+	mu      sync.Mutex
+	created map[string]createdBuild // PatchBuilds created but maybe not yet visible in the cache, by name
+}
+
+type createdBuild struct {
+	source string
+	at     time.Time
 }
 
 // SetupWithManager registers the reconciler.
@@ -167,6 +176,9 @@ func (r *SourceImageReconciler) patchStatus(ctx context.Context, si, orig *v1alp
 // It returns whether a build is in progress.
 // verified is the current patch if it verified on this pass, and is the baseline a rescan compares against.
 func (r *SourceImageReconciler) schedule(ctx context.Context, si *v1alpha1.SourceImage, verified *v1alpha1.PatchRef) (bool, error) {
+	// Sources reconcile in parallel, so counting builds and creating one is a single step.
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var builds v1alpha1.PatchBuildList
 	if err := r.List(ctx, &builds, client.InNamespace(r.Config.BuilderNamespace)); err != nil {
 		return false, err
@@ -174,12 +186,23 @@ func (r *SourceImageReconciler) schedule(ctx context.Context, si *v1alpha1.Sourc
 	var mine []v1alpha1.PatchBuild
 	active := 0
 	for _, b := range builds.Items {
+		delete(r.created, b.Name)
 		if !b.Status.Phase.Terminal() {
 			active++
 		}
 		if b.Labels[v1alpha1.LabelSourceImage] == si.Name {
 			mine = append(mine, b)
 		}
+	}
+	for name, c := range r.created {
+		if time.Since(c.at) > time.Minute {
+			delete(r.created, name) // deleted before the cache saw it
+			continue
+		}
+		if c.source == si.Name {
+			return true, nil
+		}
+		active++
 	}
 	sort.Slice(mine, func(i, j int) bool { return mine[i].CreationTimestamp.After(mine[j].CreationTimestamp.Time) })
 
@@ -252,6 +275,10 @@ func (r *SourceImageReconciler) schedule(ctx context.Context, si *v1alpha1.Sourc
 	if err := r.Create(ctx, pb); err != nil {
 		return false, err
 	}
+	if r.created == nil {
+		r.created = map[string]createdBuild{}
+	}
+	r.created[pb.Name] = createdBuild{source: si.Name, at: time.Now()}
 	r.Recorder.Eventf(si, nil, corev1.EventTypeNormal, "BuildStarted", "Schedule", "%s: %s", reason, pb.Name)
 	if rebuild {
 		p := client.MergeFrom(si.DeepCopy())

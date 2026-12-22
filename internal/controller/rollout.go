@@ -112,6 +112,15 @@ func (r *RolloutReconciler) Reconcile(ctx context.Context, req reconcile.Request
 func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout) (ctrl.Result, error) {
 	poll := ctrl.Result{RequeueAfter: 5 * time.Second}
 
+	var ns corev1.Namespace
+	if err := r.Get(ctx, client.ObjectKey{Name: ro.Namespace}, &ns); err != nil {
+		return ctrl.Result{}, err
+	}
+	if ns.Labels[v1alpha1.LabelNamespaceOptIn] != v1alpha1.OptInValue && ro.Status.Phase != "" {
+		pause(ro)
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+
 	// A team can fail the rollout for its group during an incident. This also works after success,
 	// as long as this rollout's candidate is still the selected patch.
 	if ro.Status.Phase != v1alpha1.RolloutRollingBack && ro.Status.Phase != "" {
@@ -153,10 +162,6 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		if err := r.discover(ctx, ro); err != nil {
 			return ctrl.Result{}, err
 		}
-		var ns corev1.Namespace
-		if err := r.Get(ctx, client.ObjectKey{Name: ro.Namespace}, &ns); err != nil {
-			return ctrl.Result{}, err
-		}
 		if ns.Labels[v1alpha1.LabelApproval] == "automatic" {
 			ro.Status.ApprovedBy = "policy:automatic"
 		} else {
@@ -179,18 +184,22 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		return ctrl.Result{Requeue: true}, nil
 
 	case v1alpha1.RolloutSelecting:
-		if err := r.selectCandidate(ctx, ro); err != nil {
+		if blocker, err := r.selectCandidate(ctx, ro); err != nil {
 			return ctrl.Result{}, err
+		} else if blocker != "" {
+			ro.Status.PhaseSince = ptr.To(metav1.Now()) // the dry run's deadline starts once this one is selected
+			ro.Status.Message = "waiting for rollout " + blocker + ", which is changing the same Deployment"
+			return poll, nil
 		}
 		ok, got, err := r.dryRun(ctx, ro, ro.Spec.Candidate.Ref)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		if !ok {
-			if ro.Status.PhaseSince != nil && time.Since(ro.Status.PhaseSince.Time) > time.Minute {
+			if ro.Status.PhaseSince != nil && time.Since(ro.Status.PhaseSince.Time) > admissionGrace {
 				return r.startRecovery(ctx, ro, "admission didn't apply the new mapping in a dry run; got "+got)
 			}
-			ro.Status.Message = "waiting for admission to see the new mapping"
+			ro.Status.Message = "waiting for admission to apply the new mapping; got " + got
 			return poll, nil
 		}
 		ro.Status.Phase = v1alpha1.RolloutRestarting
@@ -203,6 +212,13 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		}
 		if err := r.refreshAliases(ctx, ro); err != nil {
 			return ctrl.Result{}, err
+		}
+		// Workloads that are done keep being checked while the others wait for a restart slot, so a patch that
+		// breaks an early one doesn't reach the rest.
+		if failed, err := r.soakCheck(ctx, ro); err != nil {
+			return ctrl.Result{}, err
+		} else if failed != "" {
+			return r.startRecovery(ctx, ro, failed)
 		}
 		done, failed, err := r.progress(ctx, ro, r.candidateTarget(ro))
 		if err != nil {
@@ -241,10 +257,20 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 
 	case v1alpha1.RolloutSucceeded:
+		// Workloads created later can spell the source in a way admission doesn't know yet.
+		if err := r.refreshAliases(ctx, ro); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 
 	case v1alpha1.RolloutRollingBack:
-		done, failed, err := r.progress(ctx, ro, r.restoredTarget(ctx, ro))
+		want := r.restoredTarget(ctx, ro)
+		if ready, err := r.recoveryReady(ctx, ro, want); err != nil {
+			return ctrl.Result{}, err
+		} else if !ready {
+			return poll, nil
+		}
+		done, failed, err := r.progress(ctx, ro, want)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -261,6 +287,47 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		return ctrl.Result{}, r.clearEntryRollout(ctx, ro)
 	}
 	return ctrl.Result{}, nil
+}
+
+// admissionGrace is how long admission may take to apply a changed SwapList.
+const admissionGrace = time.Minute
+
+// pause holds a rollout whose namespace isn't opted in. The controller may not write there, and admission doesn't
+// swap, so nothing can progress. Restart slots are given up. After opting in again, the rollout restarts and checks
+// its workloads from the start, because their pods may have been replaced without a swap.
+func pause(ro *v1alpha1.PatchRollout) {
+	switch ro.Status.Phase {
+	case v1alpha1.RolloutSucceeded:
+		return
+	case v1alpha1.RolloutRestarting, v1alpha1.RolloutSoaking:
+		ro.Status.Phase = v1alpha1.RolloutSelecting
+	}
+	for i := range ro.Status.Workloads {
+		w := &ro.Status.Workloads[i]
+		if w.Phase == v1alpha1.WorkloadRestarting || w.Phase == v1alpha1.WorkloadHealthy {
+			w.Phase, w.Message = v1alpha1.WorkloadPending, "paused"
+			w.ReadySince, w.RestartBaseline, w.UnavailableSince = nil, nil, nil
+		}
+	}
+	ro.Status.PhaseSince = ptr.To(metav1.Now())
+	if ro.Status.Phase == v1alpha1.RolloutRollingBack {
+		return // keep the message: it says why the patch failed
+	}
+	ro.Status.Message = fmt.Sprintf("paused: the namespace isn't labelled %s=%s", v1alpha1.LabelNamespaceOptIn, v1alpha1.OptInValue)
+}
+
+// recoveryReady reports whether admission applies the restored mapping, so that recovery doesn't recreate pods with
+// the failed candidate. It stops waiting after admissionGrace: recovery then goes ahead and checks what pods run.
+func (r *RolloutReconciler) recoveryReady(ctx context.Context, ro *v1alpha1.PatchRollout, want target) (bool, error) {
+	pending := slices.ContainsFunc(ro.Status.Workloads, func(w v1alpha1.RolloutWorkload) bool { return w.Phase == v1alpha1.WorkloadPending })
+	if !pending || want.ref == "" || ro.Status.PhaseSince == nil || time.Since(ro.Status.PhaseSince.Time) > admissionGrace {
+		return true, nil
+	}
+	if want.ref == ro.Spec.Candidate.Ref {
+		return false, nil // the cache doesn't show the restored SwapList yet
+	}
+	ok, _, err := r.dryRun(ctx, ro, want.ref)
+	return ok, err
 }
 
 // discover adds opted-in Deployments in the namespace that ask for the source and aren't tracked yet.
@@ -365,23 +432,27 @@ func (r *RolloutReconciler) saveSwapList(ctx context.Context, sw *v1alpha1.SwapL
 	return r.Create(ctx, sw)
 }
 
-// selectCandidate points the swap-list entry at the candidate, keeping the old selection as Previous.
-func (r *RolloutReconciler) selectCandidate(ctx context.Context, ro *v1alpha1.PatchRollout) error {
+// selectCandidate points the swap-list entry at the candidate, keeping the old selection as Previous. It returns the
+// name of the rollout to wait for, if there is one, and selects nothing then.
+func (r *RolloutReconciler) selectCandidate(ctx context.Context, ro *v1alpha1.PatchRollout) (blocker string, err error) {
 	sw, exists, err := r.getSwapList(ctx, ro.Namespace)
 	if err != nil {
-		return err
+		return "", err
 	}
 	p, err := imageref.Parse(ro.Spec.Source)
 	if err != nil {
-		return err
+		return "", err
 	}
 	e := sw.Entry(ro.Spec.Source)
+	if e != nil && e.Selected != nil && e.Selected.Digest == ro.Spec.Candidate.Digest && e.Rollout == ro.Name {
+		return "", nil // already selected by this rollout
+	}
+	if blocker, err := r.blockedBy(ctx, ro, sw); err != nil || blocker != "" {
+		return blocker, err
+	}
 	if e == nil {
 		sw.Spec.Entries = append(sw.Spec.Entries, v1alpha1.SwapEntry{Source: ro.Spec.Source})
 		e = &sw.Spec.Entries[len(sw.Spec.Entries)-1]
-	}
-	if e.Selected != nil && e.Selected.Digest == ro.Spec.Candidate.Digest && e.Rollout == ro.Name {
-		return nil // already selected by this rollout
 	}
 	if e.Selected != nil && e.Selected.Digest != ro.Spec.Candidate.Digest {
 		e.Previous = e.Selected.DeepCopy()
@@ -389,12 +460,44 @@ func (r *RolloutReconciler) selectCandidate(ctx context.Context, ro *v1alpha1.Pa
 	cand := ro.Spec.Candidate
 	e.Selected = &cand
 	if e.Aliases, err = r.aliases(ctx, ro.Namespace, p); err != nil {
-		return err
+		return "", err
 	}
 	e.SourceDigest = ro.Spec.SourceDigest
 	e.Fallback = p.Repository + "@" + ro.Spec.SourceDigest
 	e.Rollout = ro.Name
-	return r.saveSwapList(ctx, sw, exists)
+	return "", r.saveSwapList(ctx, sw, exists)
+}
+
+// blockedBy returns a rollout that is restarting or recovering a Deployment this rollout would also restart. If both
+// patches were selected at once, the first restart would apply both, and one could be blamed for the other. The
+// SwapList decides who goes first: two rollouts selecting at the same time conflict on writing it. It doesn't wait
+// for soaking rollouts, since a day of soak for each image would leave Deployments with several of them unpatched.
+func (r *RolloutReconciler) blockedBy(ctx context.Context, ro *v1alpha1.PatchRollout, sw *v1alpha1.SwapList) (string, error) {
+	mine := map[string]bool{}
+	for _, w := range ro.Status.Workloads {
+		mine[w.UID] = w.Phase != v1alpha1.WorkloadIneligible
+	}
+	for _, e := range sw.Spec.Entries {
+		if e.Rollout == "" || e.Rollout == ro.Name {
+			continue
+		}
+		var other v1alpha1.PatchRollout
+		if err := r.Get(ctx, client.ObjectKey{Namespace: ro.Namespace, Name: e.Rollout}, &other); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return "", err
+		}
+		if other.Status.Phase.Terminal() || other.Status.Phase == v1alpha1.RolloutSoaking {
+			continue
+		}
+		for _, w := range other.Status.Workloads {
+			if mine[w.UID] && w.Phase != v1alpha1.WorkloadIneligible {
+				return other.Name, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // startRecovery restores the previous patch, or the pinned source for a first patch, and replaces affected pods.
@@ -415,7 +518,9 @@ func (r *RolloutReconciler) startRecovery(ctx context.Context, ro *v1alpha1.Patc
 			ro.Status.Restored = e.Selected.Tag
 		}
 	}
-	// Replace every pod that may run the candidate. Workloads the team changed or opted out stay alone.
+	// Replace every pod that may run the candidate. Workloads whose image the team changed or that opted out stay
+	// alone. A team deploy that keeps the image doesn't exempt a workload: admission gave its new pods the
+	// candidate too, and restarting keeps the team's template.
 	// Deployments created since the last pass are picked up first: admission may have given them the candidate.
 	if err := r.discover(ctx, ro); err != nil {
 		return ctrl.Result{}, err
@@ -445,31 +550,34 @@ func (r *RolloutReconciler) startRecovery(ctx context.Context, ro *v1alpha1.Patc
 }
 
 // aliases returns every spelling admission must match for a source: the standard forms (Docker Hub short
-// names and so on) plus the exact strings the namespace's Deployments use, such as tag@digest.
+// names and so on) plus the exact strings the namespace's opted-in workloads use, such as tag@digest.
 func (r *RolloutReconciler) aliases(ctx context.Context, ns string, source imageref.Parsed) ([]string, error) {
 	out := imageref.Aliases(source)
-	var deps appsv1.DeploymentList
-	if err := r.List(ctx, &deps, client.InNamespace(ns)); err != nil {
+	standard := len(out)
+	templates, err := optedInTemplates(ctx, r.Client, ns)
+	if err != nil {
 		return nil, err
 	}
-	for i := range deps.Items {
-		for _, img := range templateImages(&deps.Items[i].Spec.Template.Spec) {
-			if p, err := imageref.Parse(img); err == nil && p.Canonical() == source.Canonical() && !slices.Contains(out, img) {
+	for _, t := range templates {
+		for _, img := range templateImages(t.spec) {
+			if isSource(img, source.Canonical()) && !slices.Contains(out, img) {
 				out = append(out, img)
 			}
 		}
 	}
+	slices.Sort(out[standard:]) // listing order varies, and must not look like a change
 	return out, nil
 }
 
-// refreshAliases adds spellings that Deployments created since selection use, while this rollout owns the entry.
+// refreshAliases adds spellings that workloads created since selection use, while this rollout's candidate is
+// selected and no other rollout is changing the entry.
 func (r *RolloutReconciler) refreshAliases(ctx context.Context, ro *v1alpha1.PatchRollout) error {
 	sw, exists, err := r.getSwapList(ctx, ro.Namespace)
 	if err != nil || !exists {
 		return err
 	}
 	e := sw.Entry(ro.Spec.Source)
-	if e == nil || e.Rollout != ro.Name {
+	if e == nil || e.Rollout != "" && e.Rollout != ro.Name || e.Selected == nil || e.Selected.Digest != ro.Spec.Candidate.Digest {
 		return nil
 	}
 	p, err := imageref.Parse(ro.Spec.Source)
@@ -611,7 +719,8 @@ func (r *RolloutReconciler) restoredTarget(ctx context.Context, ro *v1alpha1.Pat
 	return t
 }
 
-// dryRun asks the API server to admit a probe pod and reports whether admission swapped in want.
+// dryRun asks the API server to admit a probe pod and reports whether admission swapped in want, and what it did
+// instead. A policy that rejects the pod, such as signature enforcement, counts as not swapping.
 func (r *RolloutReconciler) dryRun(ctx context.Context, ro *v1alpha1.PatchRollout, want string) (bool, string, error) {
 	p, err := imageref.Parse(ro.Spec.Source)
 	if err != nil {
@@ -623,9 +732,25 @@ func (r *RolloutReconciler) dryRun(ctx context.Context, ro *v1alpha1.PatchRollou
 			Namespace:    ro.Namespace,
 			Labels:       map[string]string{v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue},
 		},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "probe", Image: imageref.Aliases(p)[0]}}},
+		Spec: corev1.PodSpec{
+			// Allowed under every Pod Security level. The pod never runs.
+			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot:   ptr.To(true),
+				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			},
+			Containers: []corev1.Container{{
+				Name:  "probe",
+				Image: imageref.Aliases(p)[0],
+				SecurityContext: &corev1.SecurityContext{
+					AllowPrivilegeEscalation: ptr.To(false),
+					Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+				},
+			}},
+		},
 	}
-	if err := r.Create(ctx, pod, client.DryRunAll); err != nil {
+	if err := r.Create(ctx, pod, client.DryRunAll); apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+		return false, trimMessage("rejected: " + err.Error()), nil
+	} else if err != nil {
 		return false, "", fmt.Errorf("dry-run pod create: %w", err)
 	}
 	got := pod.Spec.Containers[0].Image
@@ -701,6 +826,7 @@ func (r *RolloutReconciler) progress(ctx context.Context, ro *v1alpha1.PatchRoll
 			return false, fmt.Sprintf("%s: rollout deadline exceeded", w.Name), nil
 		}
 		if !rolledOut(&d) {
+			w.ReadySince = nil // it must stay ready for HealthyFor without a gap
 			w.Message = fmt.Sprintf("%d/%d updated, %d available", d.Status.UpdatedReplicas, ptr.Deref(d.Spec.Replicas, 1), d.Status.AvailableReplicas)
 			continue
 		}
@@ -712,14 +838,17 @@ func (r *RolloutReconciler) progress(ctx context.Context, ro *v1alpha1.PatchRoll
 			w.Phase, w.Message = v1alpha1.WorkloadFailed, problem
 			return false, w.Name + ": " + problem, nil
 		}
-		if w.ReadySince == nil {
-			w.ReadySince, w.RestartBaseline = ptr.To(metav1.Now()), ptr.To(restarts)
-			w.Message = "running " + shortRef(want.ref) + "; checking it stays healthy"
-			continue
+		if w.RestartBaseline == nil {
+			w.RestartBaseline = ptr.To(restarts)
 		}
 		if restarts > *w.RestartBaseline {
 			w.Phase, w.Message = v1alpha1.WorkloadFailed, "containers restarted after the patch"
 			return false, w.Name + ": containers restarted after the patch", nil
+		}
+		if w.ReadySince == nil {
+			w.ReadySince = ptr.To(metav1.Now())
+			w.Message = "running " + shortRef(want.ref) + "; checking it stays healthy"
+			continue
 		}
 		if time.Since(w.ReadySince.Time) >= r.Config.HealthyFor {
 			w.Phase, w.Message = v1alpha1.WorkloadHealthy, "healthy on "+shortRef(want.ref)
@@ -887,7 +1016,7 @@ func fromRestart(pod *corev1.Pod, restartedAt string) bool {
 	return err == nil && at.After(ours)
 }
 
-// soakCheck re-checks healthy workloads while the patch soaks. Being short of available replicas is normal for a
+// soakCheck re-checks healthy workloads while others restart and while the patch soaks. Being short of available replicas is normal for a
 // while when a Deployment scales up or its pods move to another node, so that only fails the patch when it lasts
 // as long as a restart may take. Restarting containers and wrong images fail it right away.
 func (r *RolloutReconciler) soakCheck(ctx context.Context, ro *v1alpha1.PatchRollout) (string, error) {
@@ -917,7 +1046,7 @@ func (r *RolloutReconciler) soakCheck(ctx context.Context, ro *v1alpha1.PatchRol
 			return w.Name + ": " + problem, nil
 		}
 		if w.RestartBaseline != nil && restarts > *w.RestartBaseline {
-			return w.Name + ": containers restarted during soak", nil
+			return w.Name + ": containers restarted after the patch", nil
 		}
 		desired := ptr.Deref(d.Spec.Replicas, 1)
 		switch {
@@ -926,7 +1055,7 @@ func (r *RolloutReconciler) soakCheck(ctx context.Context, ro *v1alpha1.PatchRol
 		case w.UnavailableSince == nil:
 			w.UnavailableSince = ptr.To(metav1.Now())
 		case time.Since(w.UnavailableSince.Time) > r.Config.RolloutDeadline:
-			return fmt.Sprintf("%s: %d/%d available for over %s during soak", w.Name, d.Status.AvailableReplicas, desired, r.Config.RolloutDeadline), nil
+			return fmt.Sprintf("%s: %d/%d available for over %s after the patch", w.Name, d.Status.AvailableReplicas, desired, r.Config.RolloutDeadline), nil
 		}
 	}
 	return "", nil
