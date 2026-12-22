@@ -87,8 +87,8 @@ hack/                  kind-up.sh, deploy.sh, demo.sh, uninstall.sh, kubectl-cop
 
 ## Run it
 
-Needs Docker, kind, kubectl, crane and Go. `COPA_SRC` must point at a Copa checkout (default
-`~/go/src/github.com/project-copacetic/copacetic`); the worker image is built from it.
+Needs Docker, kind, kubectl, crane and Go. The worker image uses the Copa release pinned in the `Makefile`
+(`COPA_VERSION`). To try an unreleased Copa, set `COPA_SRC` to a checkout and it's built from there instead.
 
 ```sh
 make kind      # kind cluster (Kubernetes 1.37) + local registry kind-registry:5000 / localhost:5001
