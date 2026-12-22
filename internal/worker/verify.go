@@ -26,8 +26,15 @@ import (
 // Version is the worker version recorded in attestations.
 var Version = "dev"
 
-// labelsCopaMayChange are config labels Copa sets on patched images.
-var labelsCopaMayChange = []string{"BaseImage"}
+// labelsCopaMayChange are config labels Copa sets on patched images. They're listed one by one so that a label
+// this package doesn't know about fails verification. The names after BaseImage are in Copa's pkg/types.
+var labelsCopaMayChange = []string{
+	"BaseImage",
+	"sh.copa.patch.origin.kind",
+	"sh.copa.patch.origin.name",
+	"sh.copa.patch.origin.digest",
+	"sh.copa.patch.original.chainid",
+}
 
 // Verify checks every staged platform image against its source, assembles an index of the patched
 // platforms, pushes it to the patched repository with a signed attestation, and returns the result.

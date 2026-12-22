@@ -143,6 +143,15 @@ func TestCheckConfig(t *testing.T) {
 	if err := CheckConfig(base, onlyCopaLabel); err != nil {
 		t.Errorf("BaseImage label rejected: %v", err)
 	}
+	originLabels := setConfig(t, base, func(c *v1.Config) {
+		for _, k := range []string{"kind", "name", "digest"} {
+			c.Labels["sh.copa.patch.origin."+k] = "x"
+		}
+		c.Labels["sh.copa.patch.original.chainid"] = "x"
+	})
+	if err := CheckConfig(base, originLabels); err != nil {
+		t.Errorf("Copa's origin labels rejected: %v", err)
+	}
 	for name, change := range map[string]func(*v1.Config){
 		"cmd":         func(c *v1.Config) { c.Cmd = []string{"sh"} },
 		"healthcheck": func(c *v1.Config) { c.Healthcheck = &v1.HealthConfig{Test: []string{"CMD", "true"}} },
@@ -150,6 +159,7 @@ func TestCheckConfig(t *testing.T) {
 		"onbuild":     func(c *v1.Config) { c.OnBuild = []string{"RUN id"} },
 		"argsEscaped": func(c *v1.Config) { c.ArgsEscaped = true },
 		"label":       func(c *v1.Config) { c.Labels["a"] = "c" },
+		"new label":   func(c *v1.Config) { c.Labels["sh.copa.other"] = "x" },
 	} {
 		if err := CheckConfig(base, setConfig(t, base, change)); err == nil {
 			t.Errorf("%s change accepted", name)
