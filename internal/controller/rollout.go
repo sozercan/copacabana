@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -31,6 +33,7 @@ import (
 type RolloutReconciler struct {
 	client.Client
 	Config   *Config
+	Catalog  *Catalog // re-verifies a candidate before it's selected
 	Recorder events.EventRecorder
 
 	mu       sync.Mutex
@@ -208,7 +211,11 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		return ctrl.Result{Requeue: true}, nil
 
 	case v1alpha1.RolloutSelecting:
-		if blocker, err := r.selectCandidate(ctx, ro); err != nil {
+		if blocker, err := r.selectCandidate(ctx, ro); errors.Is(err, errUntrusted) {
+			ro.Status.Phase = v1alpha1.RolloutSuperseded
+			ro.Status.Message = "not selected: " + err.Error()
+			return ctrl.Result{}, nil
+		} else if err != nil {
 			return ctrl.Result{}, err
 		} else if blocker != "" {
 			ro.Status.PhaseSince = ptr.To(metav1.Now()) // the dry run's deadline starts once this one is selected
@@ -490,12 +497,20 @@ func (r *RolloutReconciler) selectCandidate(ctx context.Context, ro *v1alpha1.Pa
 	if blocker, err := r.blockedBy(ctx, ro, sw); err != nil || blocker != "" {
 		return blocker, err
 	}
+	// It verified when it was proposed, but it can have waited for approval since, and the key can have changed.
+	if err := r.recheckCandidate(ctx, ro); err != nil {
+		return "", err
+	}
 	if e == nil {
 		sw.Spec.Entries = append(sw.Spec.Entries, v1alpha1.SwapEntry{Source: ro.Spec.Source})
 		e = &sw.Spec.Entries[len(sw.Spec.Entries)-1]
 	}
 	if e.SourceDigest != "" && (e.Selected == nil || e.Selected.Digest != ro.Spec.Candidate.Digest) {
 		// Keep the source with the selection: if the tag has moved, recovery must go back to the old content.
+		if e.PreviousSourceDigest != "" {
+			e.Older = append([]v1alpha1.SwapTarget{{Patch: e.Previous, SourceDigest: e.PreviousSourceDigest}}, e.Older...)
+			e.Older = e.Older[:min(len(e.Older), maxOlder)]
+		}
 		e.Previous, e.PreviousSourceDigest = e.Selected.DeepCopy(), e.SourceDigest
 	}
 	cand := ro.Spec.Candidate
@@ -507,6 +522,20 @@ func (r *RolloutReconciler) selectCandidate(ctx context.Context, ro *v1alpha1.Pa
 	e.Fallback = p.Repository + "@" + ro.Spec.SourceDigest
 	e.Rollout = ro.Name
 	return "", r.saveSwapList(ctx, sw, exists)
+}
+
+// maxOlder limits how many selections before Previous an entry keeps.
+const maxOlder = 3
+
+func (r *RolloutReconciler) recheckCandidate(ctx context.Context, ro *v1alpha1.PatchRollout) error {
+	if r.Catalog == nil {
+		return nil
+	}
+	var si v1alpha1.SourceImage
+	if err := r.Get(ctx, client.ObjectKey{Name: ro.Spec.SourceImage}, &si); client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	return r.Catalog.Recheck(ctx, ro.Spec.Candidate, ro.Spec.SourceDigest, si.Spec.Platforms)
 }
 
 // blockedBy returns a rollout that is restarting or recovering a Deployment this rollout would also restart. If both
@@ -585,6 +614,10 @@ func (r *RolloutReconciler) restoreMapping(ctx context.Context, ro *v1alpha1.Pat
 			}
 			e.SourceDigest, e.Fallback = e.PreviousSourceDigest, p.Repository+"@"+e.PreviousSourceDigest
 			e.PreviousSourceDigest = ""
+		}
+		if len(e.Older) > 0 { // so this selection can be backed out as well
+			e.Previous, e.PreviousSourceDigest = e.Older[0].Patch, e.Older[0].SourceDigest
+			e.Older = e.Older[1:]
 		}
 		e.Rollout = ro.Name
 		if err := r.saveSwapList(ctx, sw, exists); err != nil {
@@ -837,39 +870,63 @@ func (r *RolloutReconciler) restoredTarget(ctx context.Context, ro *v1alpha1.Pat
 // dryRun asks the API server to admit a probe pod and reports whether admission swapped in want, and what it did
 // instead. A policy that rejects the pod, such as signature enforcement, counts as not swapping.
 func (r *RolloutReconciler) dryRun(ctx context.Context, ro *v1alpha1.PatchRollout, want string) (bool, string, error) {
-	p, err := imageref.Parse(ro.Spec.Source)
+	pod, probes, err := r.probePod(ctx, ro)
 	if err != nil {
 		return false, "", err
-	}
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "copa-dryrun-",
-			Namespace:    ro.Namespace,
-			Labels:       map[string]string{v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue},
-		},
-		Spec: corev1.PodSpec{
-			// Allowed under every Pod Security level. The pod never runs.
-			SecurityContext: &corev1.PodSecurityContext{
-				RunAsNonRoot:   ptr.To(true),
-				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-			},
-			Containers: []corev1.Container{{
-				Name:  "probe",
-				Image: imageref.Aliases(p)[0],
-				SecurityContext: &corev1.SecurityContext{
-					AllowPrivilegeEscalation: ptr.To(false),
-					Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-				},
-			}},
-		},
 	}
 	if err := r.Create(ctx, pod, client.DryRunAll); apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
 		return false, trimMessage("rejected: " + err.Error()), nil
 	} else if err != nil {
 		return false, "", fmt.Errorf("dry-run pod create: %w", err)
 	}
-	got := pod.Spec.Containers[0].Image
-	return got == want, got, nil
+	for _, c := range append(slices.Clone(pod.Spec.InitContainers), pod.Spec.Containers...) {
+		if probes[c.Name] && c.Image != want {
+			return false, c.Image, nil
+		}
+	}
+	return true, want, nil
+}
+
+// probePod returns a pod to dry-run and the names of its containers that ask for the source. It's a copy of a
+// workload's own pod, so quotas and policies that the workload satisfies don't reject it. Without a workload it's a
+// minimal pod that every Pod Security level allows.
+func (r *RolloutReconciler) probePod(ctx context.Context, ro *v1alpha1.PatchRollout) (*corev1.Pod, map[string]bool, error) {
+	meta := metav1.ObjectMeta{GenerateName: "copa-dryrun-", Namespace: ro.Namespace}
+	templates, err := optedInTemplates(ctx, r.Client, ro.Namespace)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, t := range templates {
+		if !usesSource(t.spec, ro.Spec.Source) {
+			continue
+		}
+		meta.Labels, meta.Annotations = maps.Clone(t.labels), maps.Clone(t.annotations)
+		delete(meta.Annotations, v1alpha1.AnnotationSwapped) // admission would skip the containers it names
+		probes := map[string]bool{}
+		for _, c := range append(slices.Clone(t.spec.InitContainers), t.spec.Containers...) {
+			probes[c.Name] = isSource(c.Image, ro.Spec.Source)
+		}
+		return &corev1.Pod{ObjectMeta: meta, Spec: *t.spec.DeepCopy()}, probes, nil
+	}
+	p, err := imageref.Parse(ro.Spec.Source)
+	if err != nil {
+		return nil, nil, err
+	}
+	meta.Labels = map[string]string{v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue}
+	return &corev1.Pod{ObjectMeta: meta, Spec: corev1.PodSpec{
+		SecurityContext: &corev1.PodSecurityContext{
+			RunAsNonRoot:   ptr.To(true),
+			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
+		Containers: []corev1.Container{{
+			Name:  "probe",
+			Image: imageref.Aliases(p)[0],
+			SecurityContext: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: ptr.To(false),
+				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			},
+		}},
+	}}, map[string]bool{"probe": true}, nil
 }
 
 // progress restarts Pending workloads within the concurrency limit and checks the ones restarting.
@@ -1194,7 +1251,7 @@ func (r *RolloutReconciler) soakCheck(ctx context.Context, ro *v1alpha1.PatchRol
 			}
 			return "", err
 		}
-		if teamDeployed(&d, w) {
+		if string(d.UID) != w.UID || teamDeployed(&d, w) {
 			w.UnavailableSince = nil
 			continue // team deployed; their new pods are checked by admission and the next rollout
 		}

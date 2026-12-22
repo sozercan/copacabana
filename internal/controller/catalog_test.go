@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -18,9 +19,11 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
@@ -188,6 +191,40 @@ func TestCatalogFindsPatchUnderAnotherName(t *testing.T) {
 	}
 	if ref, err := byDigest(catalogPlatformSrc); err != nil || ref != nil {
 		t.Fatalf("another source got %+v, %v", ref, err)
+	}
+}
+
+// A candidate that waited for approval while the signing key was replaced isn't selected.
+func TestCandidateRecheckedBeforeSelection(t *testing.T) {
+	f := newCatalogFixture(t)
+	f.publish(1)
+	cand, err := f.latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trusted := f.cat.Config.PublicKey
+	for _, tc := range []struct {
+		name string
+		key  ed25519.PublicKey
+		want v1alpha1.RolloutPhase
+	}{{"rotated", rotated, v1alpha1.RolloutSuperseded}, {"trusted", trusted, v1alpha1.RolloutSelecting}} {
+		f.cat.Config.PublicKey = tc.key
+		r := newRolloutReconciler(t)
+		admit(r, "", apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "probe", nil))
+		r.Catalog = f.cat
+		ro := rollout()
+		ro.Spec = v1alpha1.PatchRolloutSpec{Source: catalogReference, SourceDigest: catalogSourceDigest, Candidate: *cand}
+		ro.Status.Phase = v1alpha1.RolloutSelecting
+		if _, err := r.selectCandidate(f.ctx, ro); tc.want == v1alpha1.RolloutSuperseded && !errors.Is(err, errUntrusted) || tc.want != v1alpha1.RolloutSuperseded && err != nil && !apierrors.IsForbidden(err) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+		if _, err := r.step(f.ctx, ro); tc.want == v1alpha1.RolloutSuperseded && (err != nil || ro.Status.Phase != tc.want) {
+			t.Errorf("%s: %s, %v", tc.name, ro.Status.Phase, err)
+		}
 	}
 }
 

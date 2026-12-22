@@ -81,9 +81,28 @@ func (c *Catalog) Latest(ctx context.Context, sourceRepo, sourceDigest, referenc
 	return nil, errors.Join(rejected...)
 }
 
+// errUntrusted means a patch was read, and doesn't verify with the key trusted now.
+var errUntrusted = errors.New("no valid attestation from the trusted key")
+
+// Recheck verifies a patch that was found earlier. The trusted key can have changed since. The error is errUntrusted
+// if it definitely doesn't verify, and something else if that couldn't be determined.
+func (c *Catalog) Recheck(ctx context.Context, patch v1alpha1.PatchRef, sourceDigest string, sourcePlatforms []v1alpha1.PlatformDigest) error {
+	repo := attest.SubjectName(patch.Ref)
+	ref, err := c.verifyAt(ctx, repo, repo+"@"+patch.Digest, patch.Tag, sourceDigest, sourcePlatforms)
+	if registry.IsNotFound(err) || err == nil && ref == nil {
+		return errUntrusted
+	}
+	return err
+}
+
 // verify checks one patched tag. It returns nil, nil if the tag was built from a different source digest.
 func (c *Catalog) verify(ctx context.Context, repo, tag, sourceDigest string, sourcePlatforms []v1alpha1.PlatformDigest) (*v1alpha1.PatchRef, error) {
-	desc, err := c.Registry.Get(ctx, repo+":"+tag)
+	return c.verifyAt(ctx, repo, repo+":"+tag, tag, sourceDigest, sourcePlatforms)
+}
+
+// verifyAt checks the patch at a reference, which must have been signed as tag.
+func (c *Catalog) verifyAt(ctx context.Context, repo, at, tag, sourceDigest string, sourcePlatforms []v1alpha1.PlatformDigest) (*v1alpha1.PatchRef, error) {
+	desc, err := c.Registry.Get(ctx, at)
 	if err != nil {
 		return nil, err
 	}
@@ -107,9 +126,11 @@ func (c *Catalog) verify(ctx context.Context, repo, tag, sourceDigest string, so
 	if err != nil {
 		return nil, err
 	}
+	var unread error
 	for _, r := range refs {
 		env, err := c.Registry.FetchArtifact(ctx, repo+"@"+r.Digest.String())
 		if err != nil {
+			unread = err
 			continue
 		}
 		st, err := attest.Verify(env, c.Config.PublicKey)
@@ -133,7 +154,10 @@ func (c *Catalog) verify(ctx context.Context, repo, tag, sourceDigest string, so
 		}
 		return ref, nil
 	}
-	return nil, fmt.Errorf("%s:%s has no valid attestation from the trusted key", repo, tag)
+	if unread != nil {
+		return nil, fmt.Errorf("%s:%s: reading an attestation: %w", repo, tag, unread)
+	}
+	return nil, fmt.Errorf("%s:%s has %w", repo, tag, errUntrusted)
 }
 
 func patchRefFromStatement(st *attest.Statement, pinned, digest string, manifests []v1.Descriptor, sourcePlatforms []v1alpha1.PlatformDigest, required []string) (*v1alpha1.PatchRef, error) {

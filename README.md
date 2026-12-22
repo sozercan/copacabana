@@ -39,7 +39,7 @@ flowchart TB
 A `PatchRollout` moves through these phases. A team can back out at any point, including after `Succeeded`, by
 annotating a Deployment with `copa.sh/fail-rollout`: `true`, or the name of one `PatchRollout`. While `true` is there,
 later rollouts for that Deployment's images wait in `AwaitingApproval`. Remove it to let them continue. One `true` backs
-out one patch per image: to also back out the patch it restored, remove the annotation and set it again.
+out one patch per image: to also back out the patch it restored, remove the annotation and set it again (up to four earlier patches are kept).
 
 ```mermaid
 stateDiagram-v2

@@ -9,6 +9,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
@@ -703,5 +704,66 @@ func TestReleaseRestarts(t *testing.T) {
 		if ok, _ := r.reserveRestart(ctx, rollout(), "u2"); ok != want {
 			t.Errorf("%s: slot free = %v, want %v", phase, ok, want)
 		}
+	}
+}
+
+// Backing out one patch after another goes back one at a time, down to the source.
+func TestBackOutOneAtATime(t *testing.T) {
+	ctx := context.Background()
+	r := newRolloutReconciler(t)
+	digest := func(i int) string { return "sha256:" + strings.Repeat(string(rune('4'+i)), 64) }
+	var ros []*v1alpha1.PatchRollout
+	for i := range 3 {
+		ro := rollout()
+		ro.Name, ro.Spec.Candidate.Digest, ro.Spec.SourceDigest = "p"+string(rune('1'+i)), digest(i), otherDigest
+		if _, err := r.selectCandidate(ctx, ro); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.clearEntryRollout(ctx, ro); err != nil {
+			t.Fatal(err)
+		}
+		ros = append(ros, ro)
+	}
+	for i := 2; i >= 0; i-- {
+		ros[i].Status.Phase = v1alpha1.RolloutRollingBack
+		if _, err := r.restoreMapping(ctx, ros[i]); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.clearEntryRollout(ctx, ros[i]); err != nil {
+			t.Fatal(err)
+		}
+		sw, _, _ := r.getSwapList(ctx, "team")
+		e := sw.Entry(src)
+		if i == 0 && e.Selected != nil || i > 0 && (e.Selected == nil || e.Selected.Digest != digest(i-1)) {
+			t.Fatalf("after backing out p%d: %+v", i+1, e.Selected)
+		}
+	}
+}
+
+// A Deployment that was deleted and created again isn't the one that soaks.
+func TestSoakIgnoresRecreatedDeployment(t *testing.T) {
+	r, ro := soaking(t, 2, 2, 0)
+	ro.Status.Workloads[0].UID = "old"
+	ro.Status.Workloads[0].RestartedAt = "2026-06-01T00:00:00Z" // later than the pods
+	if failed, err := r.soakCheck(context.Background(), ro); err != nil || failed != "" {
+		t.Fatalf("%q, %v", failed, err)
+	}
+}
+
+// The dry run uses a workload's own pod, and looks only at the containers that ask for the source.
+func TestProbePodCopiesWorkload(t *testing.T) {
+	d := optedIn("web", "u1")
+	d.Spec.Template.Annotations = map[string]string{v1alpha1.AnnotationSwapped: "web=" + src, "team": "x"}
+	d.Spec.Template.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	d.Spec.Template.Spec.Containers = append(d.Spec.Template.Spec.Containers, corev1.Container{Name: "cache", Image: "redis:7.2.3"})
+	pod, probes, err := newRolloutReconciler(t, d).probePod(context.Background(), rollout())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.Spec.Containers[0].Resources.Limits.Cpu().String() != "1" || pod.Annotations["team"] != "x" || pod.Annotations[v1alpha1.AnnotationSwapped] != "" {
+		t.Errorf("pod = %+v", pod)
+	}
+	if !probes["web"] || probes["cache"] {
+		t.Errorf("probes = %v", probes)
 	}
 }

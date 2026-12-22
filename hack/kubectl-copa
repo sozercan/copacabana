@@ -36,7 +36,8 @@ YAML
     done
     ;;
   status)
-    kubectl get sourceimages
+    # Cluster-wide, so people who can only approve in their namespaces may not see it.
+    kubectl get sourceimages 2>/dev/null || echo "(can't list source images: they're cluster-wide and need their own permission)"
     echo
     if [ ${#ns_args[@]} -eq 0 ]; then ns_args=(-A); fi
     kubectl get patchrollouts "${ns_args[@]}"

@@ -37,13 +37,33 @@ func TestRunJobWaitsForPod(t *testing.T) {
 	}
 }
 
-// Report-only mode doesn't build or publish, whatever mode the build was started in.
+// Report-only mode deletes unfinished build and verify Jobs, and waits for them before calling the build stopped.
 func TestReportOnlyStopsUnfinishedBuilds(t *testing.T) {
-	r := &PatchBuildReconciler{Config: &Config{Mode: ModeReportOnly}}
-	for _, phase := range []v1alpha1.BuildPhase{v1alpha1.BuildBuilding, v1alpha1.BuildVerifying} {
-		pb := &v1alpha1.PatchBuild{Status: v1alpha1.PatchBuildStatus{Phase: phase}}
-		if _, err := r.step(context.Background(), pb); err != nil || pb.Status.Phase != v1alpha1.BuildScanned {
-			t.Errorf("from %s: %s, %v", phase, pb.Status.Phase, err)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		phase    v1alpha1.BuildPhase
+		finished bool
+	}{{v1alpha1.BuildBuilding, false}, {v1alpha1.BuildVerifying, false}, {v1alpha1.BuildVerifying, true}} {
+		cfg := &Config{Mode: ModeReportOnly, BuilderNamespace: "copa-builder", VerifierNamespace: "copa-verifier"}
+		pb := &v1alpha1.PatchBuild{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "copa-builder"}}
+		pb.Status.Phase, pb.Status.Platforms = tc.phase, []v1alpha1.PlatformBuild{{Platform: "linux/amd64"}}
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName(pb, "build", "linux/amd64"), Namespace: "copa-builder"}}
+		if tc.phase == v1alpha1.BuildVerifying {
+			job = &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName(pb, "verify", ""), Namespace: "copa-verifier"}}
+		}
+		if tc.finished {
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+		}
+		r := &PatchBuildReconciler{Client: newRolloutReconciler(t, job).Client, Config: cfg}
+		running, verified, err := r.stopJobs(ctx, pb)
+		if err != nil || running == tc.finished || verified != tc.finished {
+			t.Errorf("%+v: running %v, verified %v, %v", tc, running, verified, err)
+		}
+		if tc.finished {
+			continue
+		}
+		if _, err := r.step(ctx, pb); err != nil || pb.Status.Phase != v1alpha1.BuildScanned {
+			t.Errorf("%+v: %s after the Job is gone, %v", tc, pb.Status.Phase, err)
 		}
 	}
 }

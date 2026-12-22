@@ -114,14 +114,15 @@ func main() {
 		}
 	}
 	must("inventory", (&controller.InventoryReconciler{Client: c, Config: &cfg, Registry: reg, Recorder: rec}).SetupWithManager(mgr))
+	catalog := &controller.Catalog{Registry: reg, Config: &cfg}
 	must("sourceimage", (&controller.SourceImageReconciler{
-		Client: c, Config: &cfg, Catalog: &controller.Catalog{Registry: reg, Config: &cfg}, Recorder: rec,
+		Client: c, Config: &cfg, Catalog: catalog, Recorder: rec,
 	}).SetupWithManager(mgr))
 	if cfg.Mode != controller.ModeConsumer {
 		must("patchbuild", (&controller.PatchBuildReconciler{Client: c, Config: &cfg, Recorder: rec}).SetupWithManager(mgr))
 	}
 	if cfg.Mode != controller.ModeReportOnly {
-		must("rollout", (&controller.RolloutReconciler{Client: c, Config: &cfg, Recorder: rec}).SetupWithManager(mgr))
+		must("rollout", (&controller.RolloutReconciler{Client: c, Config: &cfg, Catalog: catalog, Recorder: rec}).SetupWithManager(mgr))
 		must("missedswap", (&controller.MissedSwapReconciler{Client: c, Recorder: rec}).SetupWithManager(mgr))
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -96,9 +97,20 @@ func (r *PatchBuildReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 func (r *PatchBuildReconciler) step(ctx context.Context, pb *v1alpha1.PatchBuild) (ctrl.Result, error) {
 	wait := ctrl.Result{RequeueAfter: 15 * time.Second}
 	if r.Config.Mode == ModeReportOnly && (pb.Status.Phase == v1alpha1.BuildBuilding || pb.Status.Phase == v1alpha1.BuildVerifying) {
-		pb.Status.Phase = v1alpha1.BuildScanned
-		pb.Status.Message = "stopped before publishing: the controller now runs in report-only mode"
-		return ctrl.Result{}, nil
+		running, published, err := r.stopJobs(ctx, pb)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if running {
+			pb.Status.Message = "stopping: the controller now runs in report-only mode"
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		if !published {
+			pb.Status.Phase = v1alpha1.BuildScanned
+			pb.Status.Message = "stopped before publishing: the controller now runs in report-only mode"
+			return ctrl.Result{}, nil
+		}
+		// The verify Job finished before the mode changed. Record what it did.
 	}
 	switch pb.Status.Phase {
 	case "", v1alpha1.BuildPending:
@@ -304,6 +316,40 @@ func (r *PatchBuildReconciler) step(ctx context.Context, pb *v1alpha1.PatchBuild
 		return wait, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+// stopJobs deletes the unfinished build and verify Jobs of a build. It reports whether any still has pods, and
+// whether the verify Job had already finished. Foreground deletion keeps a Job until its pods are gone, so once
+// nothing is running, nothing can publish anymore.
+func (r *PatchBuildReconciler) stopJobs(ctx context.Context, pb *v1alpha1.PatchBuild) (running, verified bool, err error) {
+	verify := client.ObjectKey{Namespace: r.Config.VerifierNamespace, Name: jobName(pb, "verify", "")}
+	keys := []client.ObjectKey{verify}
+	for _, p := range pb.Status.Platforms {
+		keys = append(keys, client.ObjectKey{Namespace: r.Config.BuilderNamespace, Name: jobName(pb, "build", p.Platform)})
+	}
+	for _, key := range keys {
+		var job batchv1.Job
+		if err := r.Get(ctx, key, &job); apierrors.IsNotFound(err) {
+			continue
+		} else if err != nil {
+			return false, false, err
+		}
+		finished := slices.ContainsFunc(job.Status.Conditions, func(c batchv1.JobCondition) bool {
+			return c.Status == corev1.ConditionTrue && (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed)
+		})
+		switch {
+		case job.DeletionTimestamp != nil:
+			running = true
+		case finished:
+			verified = verified || key == verify
+		default:
+			running = true
+			if err := r.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationForeground)); client.IgnoreNotFound(err) != nil {
+				return false, false, err
+			}
+		}
+	}
+	return running, verified, nil
 }
 
 // reservePublish reports whether pb may run its verify Job now: no other unfinished build holds the

@@ -8,7 +8,7 @@
 #   t-soak      scaled up during the soak onto a pod that takes a while to become ready, then to zero
 #   t-unready   pods stop being ready during the soak and stay that way: still rolled back
 #   t-digest    a back-out where the workload names the source by digest
-#   t-pss       a namespace that enforces the restricted Pod Security level
+#   t-pss       a namespace that enforces the restricted Pod Security level and has a quota on resources
 #   t-optout    the namespace opts out during the soak: paused, then finishes after opting in again
 #   t-crash     every controller replica is killed during the restart and again during a back-out
 #   t-moves     the tag moves to other content and back: patched each time
@@ -69,6 +69,7 @@ YAML
 
 for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-crash t-moves t-leftover; do ns $n; done
 crane copy --platform linux/amd64 localhost:5001/library/nginx:1.25.3-alpine localhost:5001/edge/moves:1.0.0 2>/dev/null
+$K -n t-pss create quota compute --hard=requests.cpu=2,limits.memory=2Gi >/dev/null
 $K label namespace t-pss pod-security.kubernetes.io/enforce=restricted >/dev/null
 deploy t-pair 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}
       - {name: cache, image: '$REDIS', readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 3}}"
@@ -81,6 +82,7 @@ deploy t-digest 2 "      - {name: web, image: 'kind-registry:5000/library/nginx@
 deploy t-pss 1 "      - name: cache
         image: '$REDIS'
         args: [--save, '', --dir, /tmp]
+        resources: {requests: {cpu: 50m}, limits: {memory: 128Mi}}
         readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 3}
         securityContext: {runAsUser: 999, runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}"
 deploy t-optout 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
@@ -143,7 +145,7 @@ result "two patched images in one pod" "Succeeded Succeeded" "$(phases t-pair)";
 result "container name that ends another's" Succeeded "$(phases t-names)"; describe t-names
 result "scaled up, then to zero, during soak" Succeeded "$(phases t-soak)"; describe t-soak
 result "readiness lost for good during soak" RolledBack "$(phases t-unready)"; describe t-unready
-result "restricted Pod Security" Succeeded "$(phases t-pss)"; describe t-pss
+result "restricted Pod Security and a quota" Succeeded "$(phases t-pss)"; describe t-pss
 result "namespace opted in again" Succeeded "$(phases t-optout)"; describe t-optout
 result "leftover back-out removed" Succeeded "$(phases t-leftover)"; describe t-leftover
 

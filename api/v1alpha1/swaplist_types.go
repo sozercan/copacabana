@@ -4,6 +4,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// SwapTarget is a selection that recovery can go back to.
+type SwapTarget struct {
+	// Patch that was selected. Nil means the source itself.
+	// +optional
+	Patch *PatchRef `json:"patch,omitempty"`
+	// SourceDigest the patch was built from.
+	SourceDigest string `json:"sourceDigest"`
+}
+
 // SwapEntry records the patch selection for one source reference in a namespace.
 type SwapEntry struct {
 	// Source is the canonical source reference, such as index.docker.io/library/nginx:1.25.3.
@@ -24,6 +33,10 @@ type SwapEntry struct {
 	// differs from SourceDigest when the tag moved before Selected was built.
 	// +optional
 	PreviousSourceDigest string `json:"previousSourceDigest,omitempty"`
+	// Older holds the selections before Previous, newest first, so that patches can be backed out one at a time.
+	// +optional
+	// +kubebuilder:validation:MaxItems=3
+	Older []SwapTarget `json:"older,omitempty"`
 	// Rollout is the PatchRollout currently changing this entry.
 	// +optional
 	Rollout string `json:"rollout,omitempty"`

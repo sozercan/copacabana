@@ -16,10 +16,11 @@ import (
 
 // podTemplate is an opted-in pod template of any workload kind the inventory understands.
 type podTemplate struct {
-	kind   string
-	obj    client.Object
-	labels map[string]string
-	spec   *corev1.PodSpec
+	kind        string
+	obj         client.Object
+	labels      map[string]string
+	annotations map[string]string
+	spec        *corev1.PodSpec
 }
 
 // optedInTemplates lists the pod templates in a namespace that carry the opt-in label. Deployments come first.
@@ -28,7 +29,7 @@ func optedInTemplates(ctx context.Context, c client.Client, ns string) ([]podTem
 	var out []podTemplate
 	add := func(kind string, obj client.Object, t *corev1.PodTemplateSpec) {
 		if t.Labels[v1alpha1.LabelWorkloadOptIn] == v1alpha1.OptInValue {
-			out = append(out, podTemplate{kind: kind, obj: obj, labels: t.Labels, spec: &t.Spec})
+			out = append(out, podTemplate{kind: kind, obj: obj, labels: t.Labels, annotations: t.Annotations, spec: &t.Spec})
 		}
 	}
 	var deps appsv1.DeploymentList
