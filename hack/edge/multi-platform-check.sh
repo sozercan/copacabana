@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 SI=nginx-dce83ce539
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 kubectl get patchbuilds -n copa-builder -l copa.sh/source-image=$SI --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.name} {.spec.reason} {.status.phase} {.metadata.creationTimestamp} {.status.completionTime}{"\n"}{end}'
