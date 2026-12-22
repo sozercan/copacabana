@@ -125,8 +125,17 @@ func RepoPath(repository string) string {
 	return repository
 }
 
-// TagBase returns the base used for patched tags: the source tag, or a digest-derived name.
+// maxTagBase leaves room for a revision suffix in a tag, which can have 128 characters.
+const maxTagBase = 110
+
+// TagBase returns the base used for patched tags: the source tag, or a digest-derived name. A tag too long to take a
+// revision suffix is shortened, with a hash that keeps different tags apart.
 func TagBase(p Parsed) string {
+	if len(p.Tag) > maxTagBase {
+		sum := sha256.Sum256([]byte(p.Tag))
+		suffix := "-" + hex.EncodeToString(sum[:])[:16]
+		return p.Tag[:maxTagBase-len(suffix)] + suffix
+	}
 	if p.Tag != "" {
 		return p.Tag
 	}

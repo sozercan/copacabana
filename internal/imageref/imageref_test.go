@@ -2,6 +2,7 @@ package imageref
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -109,5 +110,16 @@ func TestObjectName(t *testing.T) {
 	long := ObjectName("k", "this-is-a-very-long-repository-name-that-goes-on-and-on-and-on")
 	if len(long) > 63 {
 		t.Errorf("ObjectName too long: %q", long)
+	}
+}
+
+func TestTagBaseLeavesRoomForRevision(t *testing.T) {
+	long := strings.Repeat("a", 128)
+	a, b := TagBase(Parsed{Tag: long}), TagBase(Parsed{Tag: long[:127] + "b"})
+	if len(a) > maxTagBase || a == b {
+		t.Errorf("long tags: %q (%d), %q", a, len(a), b)
+	}
+	if got := TagBase(Parsed{Tag: "1.25.3-alpine"}); got != "1.25.3-alpine" {
+		t.Errorf("short tag changed to %q", got)
 	}
 }

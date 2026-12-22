@@ -95,6 +95,11 @@ func (r *PatchBuildReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 
 func (r *PatchBuildReconciler) step(ctx context.Context, pb *v1alpha1.PatchBuild) (ctrl.Result, error) {
 	wait := ctrl.Result{RequeueAfter: 15 * time.Second}
+	if r.Config.Mode == ModeReportOnly && (pb.Status.Phase == v1alpha1.BuildBuilding || pb.Status.Phase == v1alpha1.BuildVerifying) {
+		pb.Status.Phase = v1alpha1.BuildScanned
+		pb.Status.Message = "stopped before publishing: the controller now runs in report-only mode"
+		return ctrl.Result{}, nil
+	}
 	switch pb.Status.Phase {
 	case "", v1alpha1.BuildPending:
 		pb.Status.Platforms = nil
@@ -198,7 +203,7 @@ func (r *PatchBuildReconciler) step(ctx context.Context, pb *v1alpha1.PatchBuild
 		case total == 0:
 			pb.Status.Phase = v1alpha1.BuildNothingToFix
 			pb.Status.Message = "no fixable OS vulnerabilities"
-		case pb.Spec.ScanOnly:
+		case pb.Spec.ScanOnly || r.Config.Mode == ModeReportOnly:
 			pb.Status.Phase = v1alpha1.BuildScanned
 			pb.Status.Message = fmt.Sprintf("%d fixable OS vulnerabilities (report-only)", total)
 		default:
@@ -215,7 +220,12 @@ func (r *PatchBuildReconciler) step(ctx context.Context, pb *v1alpha1.PatchBuild
 			if p.StagedRef != "" {
 				continue
 			}
-			target := fmt.Sprintf("%s:%s-%s-%s", stagingRepo, TagBase(pb.Spec.Reference), pb.Name, platformSlug(p.Platform))
+			// Copa publishes nothing when there's nothing to update. The verify Job checks that for itself and puts
+			// the source image in the index.
+			if p.Fixable != nil && *p.Fixable == 0 {
+				continue
+			}
+			target := fmt.Sprintf("%s:%s-%s", stagingRepo, pb.Name, platformSlug(p.Platform))
 			out, err := r.runJob(ctx, r.buildJob(pb, p.Platform, pb.Spec.Repository+"@"+p.SourceDigest, p.ReportRef, target))
 			if err != nil {
 				return ctrl.Result{}, err
@@ -379,7 +389,8 @@ func baselineDigest(b *v1alpha1.PatchRef, platform string) string {
 }
 
 // baselineNeedsBuild reports whether the current patch has more fixable vulnerabilities than it had when verified,
-// meaning new fixes were published since. A patch that couldn't fix everything isn't rebuilt every interval.
+// meaning new fixes were published since. A patch that couldn't fix everything isn't rebuilt every interval. It
+// compares counts: a new fix that appears just as another finding goes away isn't noticed.
 func baselineNeedsBuild(pb *v1alpha1.PatchBuild) bool {
 	for _, p := range pb.Status.Platforms {
 		if p.BaselineFixable == nil || *p.BaselineFixable < 0 {
@@ -398,7 +409,6 @@ func baselineNeedsBuild(pb *v1alpha1.PatchBuild) bool {
 	return false
 }
 
-// runJob creates the Job if it doesn't exist and reports its outcome, reading the worker's termination message.
 // unschedulable reports a Job pod the scheduler can't place, so a missing builder node shows up in the status
 // instead of looking like a slow scan until the Job deadline.
 func (r *PatchBuildReconciler) unschedulable(ctx context.Context, job *batchv1.Job) string {
@@ -416,6 +426,7 @@ func (r *PatchBuildReconciler) unschedulable(ctx context.Context, job *batchv1.J
 	return ""
 }
 
+// runJob creates the Job if it doesn't exist and reports its outcome, reading the worker's termination message.
 func (r *PatchBuildReconciler) runJob(ctx context.Context, job *batchv1.Job) (jobOutcome, error) {
 	var existing batchv1.Job
 	err := r.Get(ctx, client.ObjectKeyFromObject(job), &existing)
@@ -429,23 +440,27 @@ func (r *PatchBuildReconciler) runJob(ctx context.Context, job *batchv1.Job) (jo
 		return jobOutcome{}, err
 	}
 	var complete, failed bool
+	var finished time.Time
 	for _, c := range existing.Status.Conditions {
 		if c.Status != corev1.ConditionTrue {
 			continue
 		}
 		switch c.Type {
 		case batchv1.JobComplete:
-			complete = true
+			complete, finished = true, c.LastTransitionTime.Time
 		case batchv1.JobFailed:
-			failed = true
+			failed, finished = true, c.LastTransitionTime.Time
 		}
 	}
 	if !complete && !failed {
 		return jobOutcome{waiting: r.unschedulable(ctx, &existing)}, nil
 	}
-	msg, err := r.terminationMessage(ctx, &existing)
+	msg, found, err := r.terminationMessage(ctx, &existing)
 	if err != nil {
 		return jobOutcome{}, err
+	}
+	if !found && time.Since(finished) < podCacheGrace {
+		return jobOutcome{waiting: "reading the result of Job " + existing.Name}, nil
 	}
 	if failed && msg == "" {
 		for _, c := range existing.Status.Conditions {
@@ -457,17 +472,22 @@ func (r *PatchBuildReconciler) runJob(ctx context.Context, job *batchv1.Job) (jo
 	return jobOutcome{done: complete, failed: failed, message: msg}, nil
 }
 
-func (r *PatchBuildReconciler) terminationMessage(ctx context.Context, job *batchv1.Job) (string, error) {
+// podCacheGrace is how long a finished Job's pod may take to show up as finished too. Jobs and pods are cached
+// separately, and a Job past its deadline has no pod at all.
+const podCacheGrace = 30 * time.Second
+
+// terminationMessage returns what the Job's worker reported, and whether its finished container was found.
+func (r *PatchBuildReconciler) terminationMessage(ctx context.Context, job *batchv1.Job) (string, bool, error) {
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods, client.InNamespace(job.Namespace), client.MatchingLabels{"batch.kubernetes.io/job-name": job.Name}); err != nil {
-		return "", err
+		return "", false, err
 	}
 	for _, p := range pods.Items {
 		for _, cs := range p.Status.ContainerStatuses {
 			if cs.Name == "worker" && cs.State.Terminated != nil {
-				return strings.TrimSpace(cs.State.Terminated.Message), nil
+				return strings.TrimSpace(cs.State.Terminated.Message), true, nil
 			}
 		}
 	}
-	return "", nil
+	return "", false, nil
 }

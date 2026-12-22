@@ -30,9 +30,10 @@ type BuildResult struct {
 type VerifyPlatform struct {
 	Platform     string `json:"platform"`
 	SourceDigest string `json:"sourceDigest"`
-	StagedRef    string `json:"stagedRef"`
-	ReportRef    string `json:"reportRef"`
-	VEXRef       string `json:"vexRef"`
+	// StagedRef is the patched image to check. Empty when the source had nothing to fix.
+	StagedRef string `json:"stagedRef"`
+	ReportRef string `json:"reportRef"`
+	VEXRef    string `json:"vexRef"`
 }
 
 // VerifySpec is the input to the verify step.

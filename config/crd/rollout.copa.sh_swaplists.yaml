@@ -71,8 +71,8 @@ spec:
                           description: Digest of the patched index.
                           type: string
                         platforms:
-                          description: Platforms that were patched. Every platform
-                            in the index was patched.
+                          description: 'Platforms in the index. One that had nothing
+                            to fix is the source image itself: both digests are equal.'
                           items:
                             description: PlatformPatch records what one platform of
                               a patch was built from.
@@ -108,6 +108,11 @@ spec:
                       - digest
                       - ref
                       type: object
+                    previousSourceDigest:
+                      description: |-
+                        PreviousSourceDigest is the SourceDigest that went with Previous, or with the fallback if Previous is nil. It
+                        differs from SourceDigest when the tag moved before Selected was built.
+                      type: string
                     rollout:
                       description: Rollout is the PatchRollout currently changing
                         this entry.
@@ -120,8 +125,8 @@ spec:
                           description: Digest of the patched index.
                           type: string
                         platforms:
-                          description: Platforms that were patched. Every platform
-                            in the index was patched.
+                          description: 'Platforms in the index. One that had nothing
+                            to fix is the source image itself: both digests are equal.'
                           items:
                             description: PlatformPatch records what one platform of
                               a patch was built from.

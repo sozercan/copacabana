@@ -69,7 +69,7 @@ metadata:
 spec:
   namespaceSelector:
     matchLabels: {copa.sh/patching: enabled}
-  platforms: [linux/amd64]          # every platform must be patched before a candidate is eligible
+  platforms: [linux/amd64]          # every platform must be patched, or have nothing to fix, before a candidate is eligible
   registry:
     patched: myacr.azurecr.io/patched
     staging: myacr.azurecr.io/staging
@@ -408,7 +408,7 @@ It pushes the report to `staging/reports` as an OCI artifact and writes the repo
 No BuildKit, and it never runs the image. `copa-worker verify --build nginx-4f7a-r2`:
 
 1. Reads the source and staged manifest for each platform. Fails unless the staged image's layers start with the source's layers unchanged, and the config differs only in fields Copa is expected to change.
-2. Re-scans each staged image with the same Trivy DB version the build used. Fails if any vulnerability the report listed as fixable is still there, or if a new one appears.
+2. Re-scans each staged image with the same Trivy DB version the build used. Fails if any vulnerability the report listed as fixable is still there, or if a new one appears. (The prototype uses whatever DB the Trivy server has at the time. It fails if a vulnerability the VEX claims fixed is still there, and records how many fixable ones remain.)
 3. Builds an index of the staged platform images, with annotations `copa.sh/source-digest` and `copa.sh/revision`.
 4. Works out the next revision by listing `patched/nginx` tags `1.25.3-*`. Only the builder cluster promotes, so there's one writer.
 5. Pushes the index to `patched/nginx:1.25.3-2`. Attaches the attestation and the per-platform VEX as referrers. Signs the index and the attestation with Notation and the Key Vault key.

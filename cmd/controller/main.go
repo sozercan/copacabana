@@ -34,7 +34,7 @@ func main() {
 		leader     bool
 	)
 	flag.StringVar(&cfg.Mode, "mode", controller.ModeBuilder, "report-only, builder, or consumer")
-	flag.StringVar(&platforms, "platforms", "linux/amd64", "comma-separated platforms every patch must cover")
+	flag.StringVar(&platforms, "platforms", "linux/amd64", "comma-separated platforms to patch; a patch must cover every one of them that its source has")
 	flag.StringVar(&insecure, "insecure-registries", "", "comma-separated plain-HTTP registry hosts")
 	flag.StringVar(&cfg.PatchedPrefix, "patched-prefix", "", "registry prefix for verified patches, e.g. myacr.azurecr.io/patched")
 	flag.StringVar(&cfg.StagingPrefix, "staging-prefix", "", "registry prefix build Jobs push to, e.g. myacr.azurecr.io/staging")

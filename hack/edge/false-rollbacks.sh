@@ -3,12 +3,15 @@
 # mode deploy with hack/deploy.sh's demo timings. Prints one PASS or FAIL line per case and exits 1 if any failed.
 #   t-pair      two patched images in one pod (automatic): both rollouts succeed on the same Deployment, and
 #               backing one out leaves the other patched
-#   t-names     an unpatched container whose name ends a patched one's name ("app" next to "my-app")
+#   t-names     an unpatched container whose name ends a patched one's name ("app" next to "my-app"); then a
+#               second patch, and one back-out that undoes only that
 #   t-soak      scaled up during the soak onto a pod that takes a while to become ready, then to zero
 #   t-unready   pods stop being ready during the soak and stay that way: still rolled back
 #   t-digest    a back-out where the workload names the source by digest
 #   t-pss       a namespace that enforces the restricted Pod Security level
 #   t-optout    the namespace opts out during the soak: paused, then finishes after opting in again
+#   t-crash     every controller replica is killed during the restart and again during a back-out
+#   t-moves     the tag moves to other content and back: patched each time
 #   t-leftover  copa.sh/fail-rollout=true set before the rollout: held, then resumes once it's removed
 set -euo pipefail
 K="kubectl --context ${KCTX:-kind-copa}"
@@ -64,7 +67,8 @@ $3
 YAML
 }
 
-for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-leftover; do ns $n; done
+for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-crash t-moves t-leftover; do ns $n; done
+crane copy --platform linux/amd64 localhost:5001/library/nginx:1.25.3-alpine localhost:5001/edge/moves:1.0.0 2>/dev/null
 $K label namespace t-pss pod-security.kubernetes.io/enforce=restricted >/dev/null
 deploy t-pair 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}
       - {name: cache, image: '$REDIS', readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 3}}"
@@ -80,6 +84,8 @@ deploy t-pss 1 "      - name: cache
         readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 3}
         securityContext: {runAsUser: 999, runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}"
 deploy t-optout 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
+deploy t-crash 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
+deploy t-moves 1 "      - {name: web, image: 'kind-registry:5000/edge/moves:1.0.0', readinessProbe: $NGINX_PROBE}"
 deploy t-leftover 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}" "copa.sh/fail-rollout: 'true'"
 
 # The leftover back-out holds the rollout; removing it lets the same rollout go ahead.
@@ -112,10 +118,20 @@ opt_out_during_soak() {
   $K -n t-optout get patchrollouts -o jsonpath='{.items[0].status.phase} {.items[0].status.message}' >"$TMP/optout"
   $K label namespace t-optout copa.sh/patching=enabled >/dev/null
 }
+kill_controller() { $K -n copa-system delete pods -l app=copa-rollout-controller --force --grace-period=0 >/dev/null 2>&1; }
+revisions() { $K -n "$1" get replicasets -l app=web -o name | wc -l; }
+crash_mid_rollout() {
+  wait_for 900 "$K -n t-crash get patchrollouts -o jsonpath='{.items[*].status.workloads[*].phase}' | grep -q Restarting" || true
+  kill_controller
+  wait_for 900 "finished t-crash 1" || true
+  echo "$(phases t-crash), $(revisions t-crash) revisions" >"$TMP/crash"
+}
+crash_mid_rollout & crash=$!
 scale_during_soak & scale=$!
 break_readiness_during_soak & unready=$!
 opt_out_during_soak & optout=$!
-wait $scale $unready $optout
+wait $scale $unready $optout $crash
+result "controller killed mid-restart" "Succeeded, 2 revisions" "$(cat "$TMP/crash")"
 result "namespace opted out during soak" "Selecting paused" "$(cut -d: -f1 "$TMP/optout")"
 result "scale-up during soak" Soaking "$(cat "$TMP/scaled")"
 result "t-unready was soaking when readiness broke" Soaking "$(cat "$TMP/broken")"
@@ -144,6 +160,32 @@ result "the other image keeps its patch" "cache patched, web source" "$($K -n t-
   python3 -c 'import json, sys
 pods = [p for p in json.load(sys.stdin)["items"] if not p["metadata"].get("deletionTimestamp")]
 print(", ".join(sorted({c["name"] + (" patched" if "/patched/" in c["image"] else " source") for p in pods for c in p["spec"]["containers"]})))')"
+$K -n t-crash annotate deploy web copa.sh/fail-rollout=true >/dev/null
+wait_for 60 "phases t-crash | grep -q RollingBack" || true
+kill_controller
+wait_for 400 "phases t-crash | grep -qE 'RolledBack|RecoveryFailed'" || true
+result "controller killed mid-recovery" "RolledBack, 3 revisions" "$(phases t-crash), $(revisions t-crash) revisions"; describe t-crash
+
+wait_for 600 "finished t-moves 1" || true
+n=1
+for from in nginx:1.25.4-alpine nginx:1.25.3-alpine; do # away, then back
+  crane copy --platform linux/amd64 "$from" localhost:5001/edge/moves:1.0.0 2>/dev/null
+  n=$((n + 1))
+  wait_for 900 "finished t-moves $n" || true
+done
+result "tag moved away and back" "Succeeded Succeeded Succeeded" "$(phases t-moves)"; describe t-moves
+digest=$(crane digest --insecure localhost:5001/edge/moves:1.0.0)
+result "swap list follows the tag" "$digest" "$($K -n t-moves get swaplist copa -o jsonpath='{.spec.entries[0].sourceDigest}')"
+
+# With two patches rolled out, one request undoes the newer one only.
+SI=$($K get sourceimages -o json | python3 -c 'import json, sys
+print(next(i["metadata"]["name"] for i in json.load(sys.stdin)["items"] if sys.argv[1] in i["status"].get("references", [])))' "$NGINX")
+$K annotate sourceimage "$SI" copa.sh/rebuild=force --overwrite >/dev/null
+wait_for 900 "[ \"\$(phases t-names)\" = 'Succeeded Succeeded' ]" || true
+$K -n t-names annotate deploy web copa.sh/fail-rollout=true >/dev/null
+wait_for 400 "phases t-names | grep -qE 'RolledBack|RecoveryFailed'" || true
+sleep 75 # the older rollout is checked every minute
+result "one request undoes one of two patches" "RolledBack Succeeded" "$(phases t-names)"; describe t-names
 echo "--- images in t-pair"
 $K -n t-pair get pods -o jsonpath='{range .items[*].spec.containers[*]}{.name}{" "}{.image}{"\n"}{end}' |
   sed 's|@sha256:\(.\{12\}\)[0-9a-f]*|@\1|' | sort | uniq -c

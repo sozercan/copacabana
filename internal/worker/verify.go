@@ -177,6 +177,9 @@ func verifyPlatform(ctx context.Context, reg *registry.Client, sc trivy.Scanner,
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading source: %w", err)
 	}
+	if p.StagedRef == "" {
+		return verifyClean(ctx, sc, spec, p, src)
+	}
 	staged, err := reg.Image(ctx, p.StagedRef)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading staged image: %w", err)
@@ -233,6 +236,28 @@ func verifyPlatform(ctx context.Context, reg *registry.Client, sc trivy.Scanner,
 		Fixed:            fixed,
 		RemainingFixable: len(patchedReport.Fixable()),
 	}, staged, nil
+}
+
+// verifyClean checks that a platform nobody patched has nothing to fix, so the index can hold its source image. It
+// scans the source again rather than trust the scan Job's report.
+func verifyClean(ctx context.Context, sc trivy.Scanner, spec VerifySpec, p VerifyPlatform, src v1.Image) (*attest.PlatformRecord, v1.Image, error) {
+	raw, err := sc.Scan(ctx, spec.SourceRepository+"@"+p.SourceDigest)
+	if err != nil {
+		return nil, nil, fmt.Errorf("source scan: %w", err)
+	}
+	report, err := trivy.Parse(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if report.OSFamily() == "" {
+		return nil, nil, fmt.Errorf("source scan: no OS packages detected")
+	}
+	if n := len(report.Fixable()); n > 0 {
+		return nil, nil, fmt.Errorf("source scan: %d fixable vulnerabilities, but the platform wasn't patched", n)
+	}
+	return &attest.PlatformRecord{
+		Platform: p.Platform, SourceDigest: p.SourceDigest, PatchedDigest: p.SourceDigest, ReportRef: p.ReportRef, Fixed: []string{},
+	}, src, nil
 }
 
 // CheckLayers requires the patched image to keep every source layer unchanged and only append layers.

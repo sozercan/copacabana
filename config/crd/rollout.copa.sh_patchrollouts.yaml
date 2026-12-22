@@ -66,8 +66,8 @@ spec:
                     description: Digest of the patched index.
                     type: string
                   platforms:
-                    description: Platforms that were patched. Every platform in the
-                      index was patched.
+                    description: 'Platforms in the index. One that had nothing to
+                      fix is the source image itself: both digests are equal.'
                     items:
                       description: PlatformPatch records what one platform of a patch
                         was built from.
@@ -125,6 +125,11 @@ spec:
                 description: ApprovedBy is the PatchApproval or policy that approved
                   the candidate.
                 type: string
+              backOutBy:
+                description: |-
+                  BackOutBy is the Deployment whose copa.sh/fail-rollout=true this rollout handled. The same request doesn't
+                  back out the patch that recovery restored. Cleared when the team removes the annotation.
+                type: string
               message:
                 type: string
               phase:
@@ -143,8 +148,8 @@ spec:
                   description: RolloutWorkload tracks one Deployment in a rollout.
                   properties:
                     generation:
-                      description: Generation is the Deployment generation after the
-                        controller's restart. A higher generation means a team deployed.
+                      description: Generation is the Deployment generation when the
+                        controller decided to restart it.
                       format: int64
                       type: integer
                     kind:
@@ -170,12 +175,12 @@ spec:
                       format: int32
                       type: integer
                     restartedAt:
-                      description: RestartedAt is the value the controller set on
-                        the restart annotation.
+                      description: RestartedAt is the value for the restart annotation.
+                        It's saved here before it's written to the Deployment.
                       type: string
                     templateHash:
                       description: |-
-                        TemplateHash is a hash of the pod template after the controller's restart. A different template means a
+                        TemplateHash is a hash of the pod template, without the restart annotation, when the controller restarted it. A different template means a
                         team deployed; scaling (an HPA changing replicas) changes the generation but not the template.
                       type: string
                     uid:

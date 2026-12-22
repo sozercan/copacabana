@@ -57,6 +57,14 @@ func (r *MissedSwapReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 		return ctrl.Result{}, nil
 	}
 
+	var ns corev1.Namespace
+	if err := r.Get(ctx, client.ObjectKey{Name: pod.Namespace}, &ns); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if ns.Labels[v1alpha1.LabelNamespaceOptIn] != v1alpha1.OptInValue {
+		return ctrl.Result{}, nil // the admission policy isn't bound here; the SwapList is left from before
+	}
+
 	var sw v1alpha1.SwapList
 	if err := r.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: v1alpha1.SwapListName}, &sw); err != nil {
 		if !apierrors.IsNotFound(err) {

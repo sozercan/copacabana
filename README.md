@@ -38,7 +38,8 @@ flowchart TB
 
 A `PatchRollout` moves through these phases. A team can back out at any point, including after `Succeeded`, by
 annotating a Deployment with `copa.sh/fail-rollout`: `true`, or the name of one `PatchRollout`. While `true` is there,
-later rollouts for that Deployment's images wait in `AwaitingApproval`. Remove it to let them continue.
+later rollouts for that Deployment's images wait in `AwaitingApproval`. Remove it to let them continue. One `true` backs
+out one patch per image: to also back out the patch it restored, remove the annotation and set it again.
 
 ```mermaid
 stateDiagram-v2
@@ -115,7 +116,7 @@ Demo timings are short (`--healthy-for=30s --soak=2m`); see `config/manager/cont
 | `REGISTRY` | `in-cluster` | `in-cluster`: staging and patched images in a Zot registry inside the cluster, over TLS, with separate push accounts for builders and the verifier. `external`: the host's `kind-registry` (no auth, plain HTTP) |
 | `REGISTRY_REMOTE` | | `ip:port` of another cluster's registry NodePort, for consumer clusters |
 | `MODE` | `builder` | `builder`, `consumer` or `report-only` |
-| `PLATFORMS` | `linux/amd64` | Platforms every patch must cover |
+| `PLATFORMS` | `linux/amd64` | Platforms to patch. A patch must cover every one of them that its source has |
 | `ALLOW_EMULATION` | `false` | Build platforms without matching nodes under qemu |
 | `REPLICAS` | `2` | Controller replicas (leader election) |
 | `SOURCE_AUTH` | | Docker config with registry logins, for example to avoid Docker Hub's anonymous rate limit. Private sources are still skipped |
@@ -158,6 +159,8 @@ Scripts in `hack/edge/` (start with `setup.sh`) and the forged-patch tool in `ha
 | Back-out requested from a Deployment the rollout never tracked | Honored; that Deployment's admitted pods are restarted onto the restored image |
 | Two patched images in one Deployment | Restarted by one rollout at a time; each rollout checks only its own containers |
 | Scale up, or to zero, during the soak | Not a failure. Short of replicas for longer than `--rollout-deadline`: rolled back |
+| Controller stops at any point in a restart or recovery | Resumes; no Deployment is restarted twice |
+| Tag moves, then the new content's patch fails / tag moves back | The old content runs again / its patch is rolled out again |
 | Namespace opts out during a rollout | Paused and its restart slots freed. Starts over after opting in again |
 | A policy rejects the candidate at selection | Previous mapping restored after a minute, `RolledBack` |
 | `copa.sh/fail-rollout=true` left over from an earlier back-out | Next rollout is held with a message, and continues once it's removed |
@@ -202,5 +205,12 @@ Unit tests: `make test`.
 - **Rollout scope:** only Deployments are restarted. StatefulSets and DaemonSets are listed as not restarted and
   get the patch when their pods are recreated. Ineligible Deployments aren't restarted either.
 - **Not exercised:** 24-hour soaks, real arm64 nodes, Flux, CRD version conversion, envtest.
-- **Patched repo naming** includes the source registry host (`patched/kind-registry-5000/library/nginx`) so
-  sources from different registries can't collide.
+- **Patched repo naming** includes the source registry host (`patched/kind-registry-5000/library/nginx`), with `:`
+  written as `-`. A registry at `host:5000` and one named `host-5000` would share a path. Patches are matched by source
+  digest, so neither gets the other's.
+- **Consumer mode** uses every verified patch, not only ones that finished a soak in the builder cluster. Use manual
+  approval in production until there's a signal for that.
+- **Switching to report-only** stops builds and rollouts. Patches that were already approved stay applied, and
+  `copa.sh/fail-rollout` does nothing in this mode. To go back to source images, use `hack/uninstall.sh`.
+- **Rescans** compare the number of fixable findings. A new fix that appears just as another finding goes away isn't
+  noticed until the count changes; `copa.sh/rebuild=force` builds anyway.

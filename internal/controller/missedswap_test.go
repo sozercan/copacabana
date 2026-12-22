@@ -94,7 +94,7 @@ func TestMissedSwap(t *testing.T) {
 		{"patched", msPod("patched", msPatched, "web="+msPinned), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := fake.NewClientBuilder().WithScheme(msScheme(t)).WithObjects(recoveredSwapList(), tc.pod).Build()
+			c := fake.NewClientBuilder().WithScheme(msScheme(t)).WithObjects(team(), recoveredSwapList(), tc.pod).Build()
 			got := missedSwapEvents(t, c, tc.pod.Name)
 			if missed := len(got) > 0; missed != tc.missed {
 				t.Fatalf("events = %v, want missed=%v", got, tc.missed)
@@ -103,10 +103,20 @@ func TestMissedSwap(t *testing.T) {
 	}
 }
 
+// Admission doesn't swap in a namespace that opted out, so nothing is missed there.
+func TestMissedSwapIgnoresOptedOutNamespace(t *testing.T) {
+	ns := team()
+	ns.Labels = nil
+	c := fake.NewClientBuilder().WithScheme(msScheme(t)).WithObjects(ns, recoveredSwapList(), msPod("direct", msPinned, "")).Build()
+	if got := missedSwapEvents(t, c, "direct"); len(got) != 0 {
+		t.Fatalf("events = %v", got)
+	}
+}
+
 // A transient SwapList read failure is retried instead of marking the pod checked.
 func TestMissedSwapRetriesTransientErrors(t *testing.T) {
 	failed := false
-	c := fake.NewClientBuilder().WithScheme(msScheme(t)).WithObjects(recoveredSwapList(), msPod("direct", msPinned, "")).
+	c := fake.NewClientBuilder().WithScheme(msScheme(t)).WithObjects(team(), recoveredSwapList(), msPod("direct", msPinned, "")).
 		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*v1alpha1.SwapList); ok && !failed {
 				failed = true

@@ -20,6 +20,10 @@ type SwapEntry struct {
 	// Previous is the patch that was selected before Selected.
 	// +optional
 	Previous *PatchRef `json:"previous,omitempty"`
+	// PreviousSourceDigest is the SourceDigest that went with Previous, or with the fallback if Previous is nil. It
+	// differs from SourceDigest when the tag moved before Selected was built.
+	// +optional
+	PreviousSourceDigest string `json:"previousSourceDigest,omitempty"`
 	// Rollout is the PatchRollout currently changing this entry.
 	// +optional
 	Rollout string `json:"rollout,omitempty"`

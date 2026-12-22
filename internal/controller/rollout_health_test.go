@@ -365,6 +365,14 @@ func TestHealthyPeriodStartsOver(t *testing.T) {
 	w := &ro.Status.Workloads[0]
 	w.Phase, w.RestartedAt = v1alpha1.WorkloadRestarting, time.Now().UTC().Format(time.RFC3339)
 	w.ReadySince = ptr.To(metav1.NewTime(time.Now().Add(-time.Hour)))
+	var d appsv1.Deployment
+	if err := r.Get(ctx, client.ObjectKey{Namespace: "team", Name: "web"}, &d); err != nil {
+		t.Fatal(err)
+	}
+	d.Spec.Template.Annotations = map[string]string{v1alpha1.AnnotationRestartedAt: w.RestartedAt}
+	if err := r.Update(ctx, &d); err != nil {
+		t.Fatal(err)
+	}
 	if _, failed, err := r.progress(ctx, ro, want); err != nil || failed != "" {
 		t.Fatal(failed, err)
 	}
@@ -394,5 +402,306 @@ func TestSucceededRolloutKeepsAliasesCurrent(t *testing.T) {
 	}
 	if _, ok := sw.Spec.Images[raw]; !ok {
 		t.Fatalf("%q isn't in %v", raw, sw.Spec.Images)
+	}
+}
+
+// One copa.sh/fail-rollout=true backs out one patch, not also the older one that recovery restores.
+func TestBackOutRequestAppliesOnce(t *testing.T) {
+	ctx := context.Background()
+	d := optedIn("web", "u1")
+	d.Annotations = map[string]string{v1alpha1.AnnotationFailRollout: "true"}
+	p1 := rollout()
+	p1.Name, p1.Status.Phase = "p1", v1alpha1.RolloutSucceeded
+	p2 := rollout()
+	p2.Name, p2.Status.Phase = "p2", v1alpha1.RolloutSucceeded
+	p2.Spec.Candidate.Digest = otherDigest
+	newer, older := p2.Spec.Candidate, p1.Spec.Candidate
+	r := newRolloutReconciler(t, d, p1, p2, swapList(v1alpha1.SwapEntry{Source: src, Fallback: pinnedSrc, Selected: &newer, Previous: &older}))
+	step := func(ro *v1alpha1.PatchRollout) {
+		t.Helper()
+		if _, err := r.step(ctx, ro); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Update(ctx, ro); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step(p2)
+	if selected, _ := r.candidateSelected(ctx, p2); p2.Status.Phase != v1alpha1.RolloutRollingBack || p2.Status.BackOutBy == "" || !selected {
+		t.Fatalf("the request must be recorded before anything is restored: %+v", p2.Status)
+	}
+	step(p2)
+	if selected, _ := r.candidateSelected(ctx, p1); !selected {
+		t.Fatal("p2 didn't restore p1")
+	}
+	step(p1)
+	if p1.Status.Phase != v1alpha1.RolloutSucceeded {
+		t.Fatalf("p1 is %s while p2 recovers", p1.Status.Phase)
+	}
+	p2.Status.Phase = v1alpha1.RolloutRolledBack
+	if err := r.clearEntryRollout(ctx, p2); err != nil {
+		t.Fatal(err)
+	}
+	step(p2)
+	step(p1)
+	if p1.Status.Phase != v1alpha1.RolloutSucceeded || p1.Status.BackOutBy != "" {
+		t.Fatalf("the same request backed out p1 too: %+v", p1.Status)
+	}
+
+	for _, v := range []string{"", "true"} { // removed, then asked again
+		d.Annotations[v1alpha1.AnnotationFailRollout] = v
+		if err := r.Update(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+		step(p2)
+	}
+	step(p1)
+	if p1.Status.Phase != v1alpha1.RolloutRollingBack {
+		t.Fatalf("a new request must back out p1: %+v", p1.Status)
+	}
+}
+
+// A workload the team redeployed mid-rollout still has to get off a failed candidate.
+func TestRecoveryIncludesSupersededWorkloadsOnCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		image string
+		want  v1alpha1.WorkloadPhase
+	}{{wantRef, v1alpha1.WorkloadPending}, {"nginx:1.27.0", v1alpha1.WorkloadSuperseded}} {
+		r := newRolloutReconciler(t, optedIn("web", "u1"), webPod("p", "", "", corev1.Container{Name: "web", Image: tc.image}),
+			swapList(v1alpha1.SwapEntry{Source: src, Fallback: pinnedSrc, Selected: &v1alpha1.PatchRef{Digest: candidateDigest}}))
+		ro := rollout()
+		ro.Status.Phase = v1alpha1.RolloutRollingBack
+		ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "web", UID: "u1", Phase: v1alpha1.WorkloadSuperseded}}
+		if _, err := r.restoreMapping(context.Background(), ro); err != nil {
+			t.Fatal(err)
+		}
+		if got := ro.Status.Workloads[0].Phase; got != tc.want {
+			t.Errorf("pods on %s: %s, want %s", tc.image, got, tc.want)
+		}
+	}
+}
+
+// A Deployment that became unsafe to restart while it waited isn't restarted, except to recover.
+func TestEligibilityCheckedAtRestart(t *testing.T) {
+	ctx := context.Background()
+	for name, change := range map[string]func(*appsv1.Deployment){
+		"recreate": func(d *appsv1.Deployment) { d.Spec.Strategy.Type = appsv1.RecreateDeploymentStrategyType },
+		"paused":   func(d *appsv1.Deployment) { d.Spec.Paused = true },
+	} {
+		for phase, want := range map[v1alpha1.RolloutPhase]v1alpha1.WorkloadPhase{
+			v1alpha1.RolloutRestarting: v1alpha1.WorkloadIneligible, v1alpha1.RolloutRollingBack: v1alpha1.WorkloadRestarting,
+		} {
+			d := optedIn("web", "u1")
+			change(d)
+			r := newRolloutReconciler(t, d)
+			r.Config.MaxConcurrentRestarts = 1
+			ro := rollout()
+			ro.Status.Phase = phase
+			ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "web", UID: "u1", Phase: v1alpha1.WorkloadPending}}
+			if _, _, err := r.progress(ctx, ro, target{ref: wantRef}); err != nil {
+				t.Fatal(err)
+			}
+			if got := ro.Status.Workloads[0].Phase; got != want {
+				t.Errorf("%s while %s: %s, want %s", name, phase, got, want)
+			}
+		}
+	}
+}
+
+// A deadline condition from before the restart doesn't fail the restart.
+func TestDeadlineConditionOfOlderGeneration(t *testing.T) {
+	d := optedIn("web", "u1")
+	d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionFalse, Reason: "ProgressDeadlineExceeded"}}
+	d.Generation, d.Status.ObservedGeneration = 3, 2
+	if deadlineExceeded(d) {
+		t.Error("stale condition counted")
+	}
+	d.Status.ObservedGeneration = 3
+	if !deadlineExceeded(d) {
+		t.Error("current condition ignored")
+	}
+}
+
+func getWeb(t *testing.T, r *RolloutReconciler, name string) *appsv1.Deployment {
+	t.Helper()
+	var d appsv1.Deployment
+	if err := r.Get(context.Background(), client.ObjectKey{Namespace: "team", Name: name}, &d); err != nil {
+		t.Fatal(err)
+	}
+	return &d
+}
+
+// A controller that stops right after restoring the mapping, before saving its status, resumes the recovery.
+func TestRecoveryResumesAfterLostStatus(t *testing.T) {
+	ctx := context.Background()
+	r := newRolloutReconciler(t, optedIn("web", "u1"), swapList(v1alpha1.SwapEntry{Source: src, Fallback: pinnedSrc, Selected: &v1alpha1.PatchRef{Digest: candidateDigest}}))
+	saved := rollout()
+	saved.Status.Phase = v1alpha1.RolloutRollingBack
+	saved.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "web", UID: "u1", Phase: v1alpha1.WorkloadHealthy}}
+	for attempt := range 2 { // the first result is thrown away
+		ro := saved.DeepCopy()
+		if _, err := r.step(ctx, ro); err != nil {
+			t.Fatal(err)
+		}
+		if ro.Status.Phase != v1alpha1.RolloutRollingBack || ro.Status.Restored == "" || ro.Status.Workloads[0].Phase != v1alpha1.WorkloadPending {
+			t.Fatalf("attempt %d: %+v", attempt, ro.Status)
+		}
+	}
+}
+
+// A rollout backed out before its candidate was selected has nothing to restore, and ends.
+func TestBackOutBeforeSelection(t *testing.T) {
+	for name, objs := range map[string][]client.Object{
+		"no SwapList":   nil,
+		"other patch":   {swapList(v1alpha1.SwapEntry{Source: src, Fallback: pinnedSrc, Selected: &v1alpha1.PatchRef{Digest: otherDigest}})},
+		"other sources": {swapList(v1alpha1.SwapEntry{Source: "index.docker.io/library/redis:7.2.3", Rollout: "other"})},
+	} {
+		d := optedIn("web", "u1")
+		ro := rollout()
+		d.Annotations = map[string]string{v1alpha1.AnnotationFailRollout: ro.Name}
+		r := newRolloutReconciler(t, append(objs, d)...)
+		ro.Status.Phase = v1alpha1.RolloutSelecting
+		for range 2 {
+			if _, err := r.step(context.Background(), ro); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if ro.Status.Phase != v1alpha1.RolloutRolledBack {
+			t.Errorf("%s: %s (%s)", name, ro.Status.Phase, ro.Status.Message)
+		}
+	}
+}
+
+// A Deployment that rejects its restart doesn't cause others to be restarted again, and fails at the deadline.
+func TestRejectedRestartDoesNotRepeatOthers(t *testing.T) {
+	ctx := context.Background()
+	r := newRolloutReconciler(t, optedIn("a", "u1"), optedIn("b", "u2"))
+	r.Config.MaxConcurrentRestarts, r.Config.RolloutDeadline = 2, time.Minute
+	writes := 0
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
+			if o.GetName() == "b" {
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "deployments"}, "b", nil)
+			}
+			writes++
+			return c.Patch(ctx, o, p, opts...)
+		},
+	})
+	ro := rollout()
+	ro.Status.Phase = v1alpha1.RolloutRestarting
+	ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "a", UID: "u1", Phase: v1alpha1.WorkloadPending}, {Name: "b", UID: "u2", Phase: v1alpha1.WorkloadPending}}
+	for range 4 {
+		if _, failed, err := r.progress(ctx, ro, target{ref: wantRef}); err != nil || failed != "" {
+			t.Fatal(failed, err)
+		}
+	}
+	if writes != 1 {
+		t.Errorf("a was restarted %d times, want once", writes)
+	}
+	ro.Status.Workloads[1].RestartedAt = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	if _, failed, _ := r.progress(ctx, ro, target{ref: wantRef}); !strings.Contains(failed, "restart rejected") {
+		t.Errorf("failed = %q", failed)
+	}
+}
+
+// A restart decided on an old read doesn't touch a Deployment the team has changed since.
+func TestRestartNeedsCurrentDeployment(t *testing.T) {
+	ctx := context.Background()
+	r := newRolloutReconciler(t, optedIn("web", "u1"))
+	r.Config.MaxConcurrentRestarts, r.Config.RolloutDeadline = 1, time.Minute
+	stale := getWeb(t, r, "web")
+	changed := stale.DeepCopy()
+	changed.Spec.Template.Spec.Containers[0].Image = "nginx:1.27.0"
+	if err := r.Update(ctx, changed); err != nil {
+		t.Fatal(err)
+	}
+	live := r.Client
+	r.Client = interceptor.NewClient(live.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if d, ok := o.(*appsv1.Deployment); ok {
+				stale.DeepCopyInto(d)
+				return nil
+			}
+			return c.Get(ctx, k, o, opts...)
+		},
+	})
+	ro := rollout()
+	ro.Status.Phase = v1alpha1.RolloutRestarting
+	ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "web", UID: "u1", Phase: v1alpha1.WorkloadPending}}
+	for range 2 {
+		if _, failed, err := r.progress(ctx, ro, target{ref: wantRef}); err != nil || failed != "" {
+			t.Fatal(failed, err)
+		}
+	}
+	r.Client = live
+	if v := getWeb(t, r, "web").Spec.Template.Annotations[v1alpha1.AnnotationRestartedAt]; v != "" {
+		t.Fatalf("restarted the team's new version at %s", v)
+	}
+}
+
+// When the tag moved between two patches, recovery goes back to the content that ran before, not the new content.
+func TestRecoveryAfterTagMoved(t *testing.T) {
+	ctx := context.Background()
+	oldDigest := strings.SplitN(pinnedSrc, "@", 2)[1]
+	r := newRolloutReconciler(t, swapList(v1alpha1.SwapEntry{Source: src, SourceDigest: oldDigest, Fallback: pinnedSrc}))
+	ro := rollout()
+	ro.Spec.SourceDigest = otherDigest
+	if _, err := r.selectCandidate(ctx, ro); err != nil {
+		t.Fatal(err)
+	}
+	ro.Status.Phase = v1alpha1.RolloutRollingBack
+	if _, err := r.restoreMapping(ctx, ro); err != nil {
+		t.Fatal(err)
+	}
+	sw, _, _ := r.getSwapList(ctx, "team")
+	if e := sw.Entry(src); e.Fallback != pinnedSrc || e.SourceDigest != oldDigest || e.Selected != nil {
+		t.Fatalf("restored %+v, want %s", e, pinnedSrc)
+	}
+}
+
+// "true" on a Deployment that moved to another image isn't about the image it used to run.
+func TestBackOutNeedsCurrentUse(t *testing.T) {
+	ctx := context.Background()
+	d := optedIn("web", "u1")
+	d.Spec.Template.Spec.Containers[0].Image = "nginx:1.27.0"
+	r := newRolloutReconciler(t, d)
+	ro := rollout()
+	ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "web", UID: "u1", Phase: v1alpha1.WorkloadSuperseded}}
+	for value, want := range map[string]bool{"true": false, ro.Name: true} {
+		d.Annotations = map[string]string{v1alpha1.AnnotationFailRollout: value}
+		if err := r.Update(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+		if who, _, err := r.failRequested(ctx, ro); err != nil || (who != "") != want {
+			t.Errorf("%q: %q, %v", value, who, err)
+		}
+	}
+}
+
+// Desired replicas drop to zero before the status follows.
+func TestScalingToZeroWithOldStatus(t *testing.T) {
+	r, ro := soaking(t, 0, 2, 0)
+	if failed, err := r.soakCheck(context.Background(), ro); err != nil || failed != "" {
+		t.Fatalf("%q, %v", failed, err)
+	}
+}
+
+// A slot is free as soon as the workload's saved status says it isn't restarting.
+func TestReleaseRestarts(t *testing.T) {
+	ctx := context.Background()
+	r := newRolloutReconciler(t)
+	r.Config.MaxConcurrentRestarts = 1
+	ro := rollout()
+	ro.Status.Workloads = []v1alpha1.RolloutWorkload{{UID: "u1", Phase: v1alpha1.WorkloadRestarting}}
+	if ok, err := r.reserveRestart(ctx, ro, "u1"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	for phase, want := range map[v1alpha1.WorkloadPhase]bool{v1alpha1.WorkloadRestarting: false, v1alpha1.WorkloadHealthy: true} {
+		ro.Status.Workloads[0].Phase = phase
+		r.reserved = map[string]reservation{"u1": {rollout: "team/ro", at: time.Now()}}
+		r.releaseRestarts(ro)
+		if ok, _ := r.reserveRestart(ctx, rollout(), "u2"); ok != want {
+			t.Errorf("%s: slot free = %v, want %v", phase, ok, want)
+		}
 	}
 }

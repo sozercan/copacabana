@@ -66,11 +66,17 @@ func (r *RolloutReconciler) rolloutsForDeployment(ctx context.Context, o client.
 	}
 	var out []reconcile.Request
 	for _, ro := range ros.Items {
-		if !ro.Status.Phase.Terminal() || ro.Status.Phase == v1alpha1.RolloutSucceeded {
+		if !finished(&ro) {
 			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&ro)})
 		}
 	}
 	return out
+}
+
+// finished reports whether nothing can change a rollout anymore. A succeeded one can still be backed out, and a
+// backed-out one watches for the team to remove the request it handled.
+func finished(ro *v1alpha1.PatchRollout) bool {
+	return ro.Status.Phase.Terminal() && ro.Status.Phase != v1alpha1.RolloutSucceeded && ro.Status.BackOutBy == ""
 }
 
 // Reconcile advances one PatchRollout.
@@ -79,7 +85,7 @@ func (r *RolloutReconciler) Reconcile(ctx context.Context, req reconcile.Request
 	if err := r.Get(ctx, req.NamespacedName, &ro); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if ro.Status.Phase.Terminal() && ro.Status.Phase != v1alpha1.RolloutSucceeded {
+	if finished(&ro) {
 		return ctrl.Result{}, nil
 	}
 	orig := ro.DeepCopy()
@@ -106,6 +112,7 @@ func (r *RolloutReconciler) Reconcile(ctx context.Context, req reconcile.Request
 	if err := r.Status().Patch(ctx, &ro, client.MergeFrom(orig)); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.releaseRestarts(&ro)
 	return res, nil
 }
 
@@ -121,6 +128,16 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 
+	if ro.Status.Phase.Terminal() && ro.Status.Phase != v1alpha1.RolloutSucceeded {
+		if who, named, err := r.failRequested(ctx, ro); err != nil {
+			return ctrl.Result{}, err
+		} else if who == "" || named {
+			ro.Status.BackOutBy = "" // no "true" is left, so the next one is a new request
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+
 	// A team can fail the rollout for its group during an incident. This also works after success,
 	// as long as this rollout's candidate is still the selected patch.
 	if ro.Status.Phase != v1alpha1.RolloutRollingBack && ro.Status.Phase != "" {
@@ -130,7 +147,11 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 			if ro.Status.Phase == v1alpha1.RolloutSucceeded {
 				selected, err := r.candidateSelected(ctx, ro)
 				if err != nil || !selected {
-					return ctrl.Result{}, err
+					return ctrl.Result{RequeueAfter: time.Minute}, err
+				}
+				// The same "true" may already have backed out a newer patch, which put this one back.
+				if handled, err := r.backOutHandled(ctx, ro); err != nil || handled && !named {
+					return ctrl.Result{RequeueAfter: time.Minute}, err
 				}
 			}
 			if ro.Status.Phase == v1alpha1.RolloutPending || ro.Status.Phase == v1alpha1.RolloutAwaitingApproval {
@@ -145,7 +166,10 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 				ro.Status.Message = "cancelled before selection by " + who
 				return ctrl.Result{}, nil
 			}
-			return r.startRecovery(ctx, ro, "failed by team request on "+who)
+			if !named {
+				ro.Status.BackOutBy = who
+			}
+			return startRecovery(ro, "failed by team request on "+who), nil
 		}
 	}
 
@@ -197,7 +221,7 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		}
 		if !ok {
 			if ro.Status.PhaseSince != nil && time.Since(ro.Status.PhaseSince.Time) > admissionGrace {
-				return r.startRecovery(ctx, ro, "admission didn't apply the new mapping in a dry run; got "+got)
+				return startRecovery(ro, "admission didn't apply the new mapping in a dry run; got "+got), nil
 			}
 			ro.Status.Message = "waiting for admission to apply the new mapping; got " + got
 			return poll, nil
@@ -218,14 +242,14 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		if failed, err := r.soakCheck(ctx, ro); err != nil {
 			return ctrl.Result{}, err
 		} else if failed != "" {
-			return r.startRecovery(ctx, ro, failed)
+			return startRecovery(ro, failed), nil
 		}
 		done, failed, err := r.progress(ctx, ro, r.candidateTarget(ro))
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		if failed != "" {
-			return r.startRecovery(ctx, ro, failed)
+			return startRecovery(ro, failed), nil
 		}
 		if !done {
 			return poll, nil
@@ -238,7 +262,7 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		if failed, err := r.soakCheck(ctx, ro); err != nil {
 			return ctrl.Result{}, err
 		} else if failed != "" {
-			return r.startRecovery(ctx, ro, failed)
+			return startRecovery(ro, failed), nil
 		}
 		if ro.Status.PhaseSince != nil && time.Since(ro.Status.PhaseSince.Time) < r.Config.Soak {
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
@@ -264,6 +288,9 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 
 	case v1alpha1.RolloutRollingBack:
+		if ro.Status.Restored == "" {
+			return r.restoreMapping(ctx, ro)
+		}
 		want := r.restoredTarget(ctx, ro)
 		if ready, err := r.recoveryReady(ctx, ro, want); err != nil {
 			return ctrl.Result{}, err
@@ -296,10 +323,10 @@ const admissionGrace = time.Minute
 // swap, so nothing can progress. Restart slots are given up. After opting in again, the rollout restarts and checks
 // its workloads from the start, because their pods may have been replaced without a swap.
 func pause(ro *v1alpha1.PatchRollout) {
-	switch ro.Status.Phase {
-	case v1alpha1.RolloutSucceeded:
+	if ro.Status.Phase.Terminal() {
 		return
-	case v1alpha1.RolloutRestarting, v1alpha1.RolloutSoaking:
+	}
+	if ro.Status.Phase == v1alpha1.RolloutRestarting || ro.Status.Phase == v1alpha1.RolloutSoaking {
 		ro.Status.Phase = v1alpha1.RolloutSelecting
 	}
 	for i := range ro.Status.Workloads {
@@ -366,10 +393,7 @@ func (r *RolloutReconciler) discover(ctx context.Context, ro *v1alpha1.PatchRoll
 			continue
 		}
 		w := v1alpha1.RolloutWorkload{Name: d.Name, UID: string(d.UID), Phase: v1alpha1.WorkloadPending}
-		if reason := eligibility(d, ro.Spec.Source); reason != "" && r.Config.RequireSafeStrategy {
-			w.Phase = v1alpha1.WorkloadIneligible
-			w.Message = reason + "; admission still applies the patch when this Deployment next creates pods"
-		}
+		r.markIneligible(d, &w, ro.Spec.Source)
 		ro.Status.Workloads = append(ro.Status.Workloads, w)
 	}
 	return nil
@@ -382,6 +406,22 @@ func usesSource(spec *corev1.PodSpec, source string) bool {
 		}
 	}
 	return false
+}
+
+// markIneligible marks a workload that can't be restarted safely now, and reports whether it did.
+func (r *RolloutReconciler) markIneligible(d *appsv1.Deployment, w *v1alpha1.RolloutWorkload, source string) bool {
+	reason := ""
+	if d.Spec.Paused {
+		reason = "is paused, so a restart wouldn't replace its pods"
+	} else if r.Config.RequireSafeStrategy {
+		reason = eligibility(d, source)
+	}
+	if reason == "" {
+		return false
+	}
+	w.Phase = v1alpha1.WorkloadIneligible
+	w.Message = reason + "; admission still applies the patch when this Deployment next creates pods"
+	return true
 }
 
 // eligibility returns why a Deployment can't be restarted safely, or "".
@@ -454,8 +494,9 @@ func (r *RolloutReconciler) selectCandidate(ctx context.Context, ro *v1alpha1.Pa
 		sw.Spec.Entries = append(sw.Spec.Entries, v1alpha1.SwapEntry{Source: ro.Spec.Source})
 		e = &sw.Spec.Entries[len(sw.Spec.Entries)-1]
 	}
-	if e.Selected != nil && e.Selected.Digest != ro.Spec.Candidate.Digest {
-		e.Previous = e.Selected.DeepCopy()
+	if e.SourceDigest != "" && (e.Selected == nil || e.Selected.Digest != ro.Spec.Candidate.Digest) {
+		// Keep the source with the selection: if the tag has moved, recovery must go back to the old content.
+		e.Previous, e.PreviousSourceDigest = e.Selected.DeepCopy(), e.SourceDigest
 	}
 	cand := ro.Spec.Candidate
 	e.Selected = &cand
@@ -481,14 +522,17 @@ func (r *RolloutReconciler) blockedBy(ctx context.Context, ro *v1alpha1.PatchRol
 		if e.Rollout == "" || e.Rollout == ro.Name {
 			continue
 		}
-		var other v1alpha1.PatchRollout
-		if err := r.Get(ctx, client.ObjectKey{Namespace: ro.Namespace, Name: e.Rollout}, &other); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
+		other, err := r.activeRollout(ctx, ro.Namespace, e.Rollout)
+		if err != nil {
 			return "", err
 		}
-		if other.Status.Phase.Terminal() || other.Status.Phase == v1alpha1.RolloutSoaking {
+		if other == nil {
+			continue
+		}
+		if e.Source == ro.Spec.Source {
+			return other.Name, nil
+		}
+		if other.Status.Phase == v1alpha1.RolloutSoaking {
 			continue
 		}
 		for _, w := range other.Status.Workloads {
@@ -500,24 +544,58 @@ func (r *RolloutReconciler) blockedBy(ctx context.Context, ro *v1alpha1.PatchRol
 	return "", nil
 }
 
-// startRecovery restores the previous patch, or the pinned source for a first patch, and replaces affected pods.
-func (r *RolloutReconciler) startRecovery(ctx context.Context, ro *v1alpha1.PatchRollout, reason string) (ctrl.Result, error) {
+// startRecovery records that the candidate failed. Nothing else changes until that is saved, so a controller that
+// stops at any point during recovery carries on with it.
+func startRecovery(ro *v1alpha1.PatchRollout, reason string) ctrl.Result {
+	ro.Status.Phase = v1alpha1.RolloutRollingBack
+	ro.Status.Message = reason
+	return ctrl.Result{Requeue: true}
+}
+
+// restoreMapping puts back what was selected before the candidate, or the pinned source for a first patch, and
+// lists the workloads whose pods must be replaced. It can run again if its result wasn't saved: an entry that this
+// rollout owns and that no longer selects the candidate is one it already restored.
+func (r *RolloutReconciler) restoreMapping(ctx context.Context, ro *v1alpha1.PatchRollout) (ctrl.Result, error) {
 	sw, exists, err := r.getSwapList(ctx, ro.Namespace)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if e := sw.Entry(ro.Spec.Source); e != nil && e.Selected != nil && e.Selected.Digest == ro.Spec.Candidate.Digest {
-		e.Selected = e.Previous
-		e.Previous = nil
+	e := sw.Entry(ro.Spec.Source)
+	selected := e != nil && e.Selected != nil && e.Selected.Digest == ro.Spec.Candidate.Digest
+	if e == nil || !selected && e.Rollout != ro.Name {
+		ro.Status.Phase = v1alpha1.RolloutRolledBack
+		ro.Status.Message = "nothing to restore, the candidate isn't selected; " + ro.Status.Message
+		return ctrl.Result{}, nil
+	}
+	if selected {
+		if e.Rollout != "" && e.Rollout != ro.Name {
+			other, err := r.activeRollout(ctx, ro.Namespace, e.Rollout)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if other != nil { // it is restoring this candidate; let it finish
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+			}
+		}
+		e.Selected, e.Previous = e.Previous, nil
+		if e.PreviousSourceDigest != "" {
+			p, err := imageref.Parse(ro.Spec.Source)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			e.SourceDigest, e.Fallback = e.PreviousSourceDigest, p.Repository+"@"+e.PreviousSourceDigest
+			e.PreviousSourceDigest = ""
+		}
 		e.Rollout = ro.Name
 		if err := r.saveSwapList(ctx, sw, exists); err != nil {
 			return ctrl.Result{}, err
 		}
-		ro.Status.Restored = e.Fallback + " (unpatched source, pinned)"
-		if e.Selected != nil {
-			ro.Status.Restored = e.Selected.Tag
-		}
 	}
+	ro.Status.Restored = e.Fallback + " (unpatched source, pinned)"
+	if e.Selected != nil {
+		ro.Status.Restored = e.Selected.Tag
+	}
+	ro.Status.PhaseSince = ptr.To(metav1.Now()) // admission has admissionGrace from here to apply it
 	// Replace every pod that may run the candidate. Workloads whose image the team changed or that opted out stay
 	// alone. A team deploy that keeps the image doesn't exempt a workload: admission gave its new pods the
 	// candidate too, and restarting keeps the team's template.
@@ -531,22 +609,34 @@ func (r *RolloutReconciler) startRecovery(ctx context.Context, ro *v1alpha1.Patc
 		case v1alpha1.WorkloadRestarting, v1alpha1.WorkloadHealthy, v1alpha1.WorkloadFailed:
 			w.Phase = v1alpha1.WorkloadPending
 			w.ReadySince, w.RestartBaseline, w.UnavailableSince, w.Message = nil, nil, nil, "recovery"
-		case v1alpha1.WorkloadPending:
+		case v1alpha1.WorkloadPending, v1alpha1.WorkloadSuperseded:
 			runs, err := r.runsDigest(ctx, ro.Namespace, w.Name, ro.Spec.Candidate.Digest)
 			if err != nil {
 				return ctrl.Result{}, err
 			}
 			if runs {
+				w.Phase = v1alpha1.WorkloadPending
+				w.ReadySince, w.RestartBaseline, w.UnavailableSince = nil, nil, nil
 				w.Message = "recovery: pods were admitted with the candidate"
-			} else {
+			} else if w.Phase == v1alpha1.WorkloadPending {
 				w.Phase = v1alpha1.WorkloadSuperseded
 				w.Message = "never restarted onto the candidate"
 			}
 		}
 	}
-	ro.Status.Phase = v1alpha1.RolloutRollingBack
-	ro.Status.Message = reason
 	return ctrl.Result{Requeue: true}, nil
+}
+
+// activeRollout returns a rollout that hasn't reached a final phase, or nil.
+func (r *RolloutReconciler) activeRollout(ctx context.Context, ns, name string) (*v1alpha1.PatchRollout, error) {
+	var ro v1alpha1.PatchRollout
+	if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &ro); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if ro.Status.Phase.Terminal() {
+		return nil, nil
+	}
+	return &ro, nil
 }
 
 // aliases returns every spelling admission must match for a source: the standard forms (Docker Hub short
@@ -651,8 +741,8 @@ func (r *RolloutReconciler) candidateSelected(ctx context.Context, ro *v1alpha1.
 
 // failRequested returns the Deployment that asked to fail this rollout, if any, and whether it named this rollout
 // rather than saying "true".
-// Any Deployment the rollout tracks, or any opted-in Deployment that asks for the source (including ones
-// created after the restarts, whose pods admission gave the candidate), can request it.
+// Any opted-in Deployment that asks for the source can request it, including ones created after the restarts, whose
+// pods admission gave the candidate. One that was tracked but has moved to another image must name the rollout.
 func (r *RolloutReconciler) failRequested(ctx context.Context, ro *v1alpha1.PatchRollout) (who string, named bool, err error) {
 	var deps appsv1.DeploymentList
 	if err := r.List(ctx, &deps, client.InNamespace(ro.Namespace)); err != nil {
@@ -668,7 +758,7 @@ func (r *RolloutReconciler) failRequested(ctx context.Context, ro *v1alpha1.Patc
 		if v != ro.Name && v != "true" {
 			continue
 		}
-		if tracked[string(d.UID)] ||
+		if tracked[string(d.UID)] && v == ro.Name ||
 			d.Spec.Template.Labels[v1alpha1.LabelWorkloadOptIn] == v1alpha1.OptInValue && usesSource(&d.Spec.Template.Spec, ro.Spec.Source) {
 			who = "deployment/" + d.Name
 			if v == ro.Name {
@@ -677,6 +767,25 @@ func (r *RolloutReconciler) failRequested(ctx context.Context, ro *v1alpha1.Patc
 		}
 	}
 	return who, false, nil
+}
+
+// backOutHandled reports whether another rollout of the same source already handled a copa.sh/fail-rollout=true that
+// the team hasn't removed, or is changing the SwapList entry right now, in which case it's too early to tell.
+func (r *RolloutReconciler) backOutHandled(ctx context.Context, ro *v1alpha1.PatchRollout) (bool, error) {
+	sw, _, err := r.getSwapList(ctx, ro.Namespace)
+	if err != nil {
+		return false, err
+	}
+	if e := sw.Entry(ro.Spec.Source); e != nil && e.Rollout != "" && e.Rollout != ro.Name {
+		return true, nil
+	}
+	var all v1alpha1.PatchRolloutList
+	if err := r.List(ctx, &all, client.InNamespace(ro.Namespace)); err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(all.Items, func(o v1alpha1.PatchRollout) bool {
+		return o.Name != ro.Name && o.Spec.Source == ro.Spec.Source && o.Status.BackOutBy != ""
+	}), nil
 }
 
 // target is what pods must run: the image reference and every digest that counts as that image.
@@ -710,10 +819,16 @@ func (r *RolloutReconciler) restoredTarget(ctx context.Context, ro *v1alpha1.Pat
 		return t
 	}
 	t := target{ref: e.Fallback, digests: []string{e.SourceDigest}}
-	var si v1alpha1.SourceImage
-	if err := r.Get(ctx, client.ObjectKey{Name: ro.Spec.SourceImage}, &si); err == nil {
-		for _, p := range si.Spec.Platforms {
-			t.digests = append(t.digests, p.Digest)
+	// The fallback can be older than this rollout's source, if the tag moved in between.
+	var sources v1alpha1.SourceImageList
+	if err := r.List(ctx, &sources); err == nil {
+		for _, si := range sources.Items {
+			if si.Spec.Repository+"@"+si.Spec.Digest != e.Fallback {
+				continue
+			}
+			for _, p := range si.Spec.Platforms {
+				t.digests = append(t.digests, p.Digest)
+			}
 		}
 	}
 	return t
@@ -789,6 +904,10 @@ func (r *RolloutReconciler) progress(ctx context.Context, ro *v1alpha1.PatchRoll
 		}
 
 		if w.Phase == v1alpha1.WorkloadPending {
+			// The Deployment can have changed while it waited. Recovery restarts it regardless, to get off a bad patch.
+			if ro.Status.Phase != v1alpha1.RolloutRollingBack && r.markIneligible(&d, w, ro.Spec.Source) {
+				continue
+			}
 			ok, err := r.reserveRestart(ctx, ro, w.UID)
 			if err != nil {
 				return false, "", err
@@ -798,17 +917,10 @@ func (r *RolloutReconciler) progress(ctx context.Context, ro *v1alpha1.PatchRoll
 				w.Message = "waiting for a restart slot"
 				continue
 			}
-			restartedAt := time.Now().UTC().Format(time.RFC3339)
-			p := client.MergeFrom(d.DeepCopy())
-			if d.Spec.Template.Annotations == nil {
-				d.Spec.Template.Annotations = map[string]string{}
-			}
-			d.Spec.Template.Annotations[v1alpha1.AnnotationRestartedAt] = restartedAt
-			if err := r.Patch(ctx, &d, p); err != nil {
-				return false, "", err
-			}
-			w.Phase, w.RestartedAt, w.Generation, w.Message = v1alpha1.WorkloadRestarting, restartedAt, d.Generation, "restarting"
-			w.TemplateHash = templateHash(&d)
+			// Only the intent is recorded here. The next pass writes the restart, so losing either write doesn't
+			// restart the Deployment twice or lose track of it.
+			w.Phase, w.RestartedAt, w.Message = v1alpha1.WorkloadRestarting, nextRestart(&d, w), "restarting"
+			w.Generation, w.TemplateHash = d.Generation, templateHash(&d)
 			done = false
 			continue
 		}
@@ -821,9 +933,31 @@ func (r *RolloutReconciler) progress(ctx context.Context, ro *v1alpha1.PatchRoll
 		}
 		done = false
 		started, _ := time.Parse(time.RFC3339, w.RestartedAt)
-		if deadlineExceeded(&d) || time.Since(started) > r.Config.RolloutDeadline {
-			w.Phase, w.Message = v1alpha1.WorkloadFailed, "rollout deadline exceeded"
-			return false, fmt.Sprintf("%s: rollout deadline exceeded", w.Name), nil
+		expired := time.Since(started) > r.Config.RolloutDeadline
+		if !expired && !restartedSince(d.Spec.Template.Annotations, w.RestartedAt) {
+			if ro.Status.Phase != v1alpha1.RolloutRollingBack && r.markIneligible(&d, w, ro.Spec.Source) {
+				continue
+			}
+			// The lock makes this fail if the team changed the Deployment since it was read; the next pass looks
+			// again. One Deployment that can't be written must not keep the others' progress from being saved.
+			before := d.DeepCopy()
+			if d.Spec.Template.Annotations == nil {
+				d.Spec.Template.Annotations = map[string]string{}
+			}
+			d.Spec.Template.Annotations[v1alpha1.AnnotationRestartedAt] = w.RestartedAt
+			if err := r.Patch(ctx, &d, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil && !apierrors.IsConflict(err) {
+				w.Message = trimMessage("restart rejected: " + err.Error())
+				logf.FromContext(ctx).Info("restart rejected", "deployment", w.Name, "error", err.Error())
+			}
+			continue
+		}
+		if expired || deadlineExceeded(&d) {
+			reason := "rollout deadline exceeded"
+			if strings.HasPrefix(w.Message, "restart rejected") {
+				reason += "; " + w.Message
+			}
+			w.Phase, w.Message = v1alpha1.WorkloadFailed, reason
+			return false, w.Name + ": " + reason, nil
 		}
 		if !rolledOut(&d) {
 			w.ReadySince = nil // it must stay ready for HealthyFor without a gap
@@ -855,6 +989,17 @@ func (r *RolloutReconciler) progress(ctx context.Context, ro *v1alpha1.PatchRoll
 		}
 	}
 	return done, "", nil
+}
+
+// nextRestart returns a restart time later than the Deployment's last one, so pods from before it can be told apart.
+func nextRestart(d *appsv1.Deployment, w *v1alpha1.RolloutWorkload) string {
+	next := time.Now().UTC().Truncate(time.Second)
+	for _, v := range []string{d.Spec.Template.Annotations[v1alpha1.AnnotationRestartedAt], w.RestartedAt} {
+		if last, err := time.Parse(time.RFC3339, v); err == nil && !next.After(last) {
+			next = last.UTC().Truncate(time.Second).Add(time.Second)
+		}
+	}
+	return next.Format(time.RFC3339)
 }
 
 func shortRef(ref string) string {
@@ -915,7 +1060,21 @@ func (r *RolloutReconciler) reserveRestart(ctx context.Context, ro *v1alpha1.Pat
 	return true, nil
 }
 
+// releaseRestarts gives back slots held in memory for workloads whose saved status says they aren't restarting.
+func (r *RolloutReconciler) releaseRestarts(ro *v1alpha1.PatchRollout) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, w := range ro.Status.Workloads {
+		if w.Phase != v1alpha1.WorkloadRestarting && r.reserved[w.UID].rollout == client.ObjectKeyFromObject(ro).String() {
+			delete(r.reserved, w.UID)
+		}
+	}
+}
+
 func deadlineExceeded(d *appsv1.Deployment) bool {
+	if d.Status.ObservedGeneration < d.Generation {
+		return false // the conditions are still about the pods before the restart
+	}
 	for _, c := range d.Status.Conditions {
 		if c.Type == appsv1.DeploymentProgressing && c.Status == corev1.ConditionFalse && c.Reason == "ProgressDeadlineExceeded" {
 			return true
@@ -952,7 +1111,7 @@ func (r *RolloutReconciler) checkPods(ctx context.Context, d *appsv1.Deployment,
 	checked := 0
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.DeletionTimestamp != nil || !fromRestart(pod, restartedAt) {
+		if pod.DeletionTimestamp != nil || !restartedSince(pod.Annotations, restartedAt) {
 			continue
 		}
 		checked++
@@ -989,7 +1148,8 @@ func (r *RolloutReconciler) checkPods(ctx context.Context, d *appsv1.Deployment,
 			}
 		}
 	}
-	if checked == 0 && d.Status.AvailableReplicas > 0 { // none are expected when scaled to zero
+	// None are expected when scaled to zero, whatever the status still says.
+	if checked == 0 && ptr.Deref(d.Spec.Replicas, 1) > 0 && d.Status.AvailableReplicas > 0 {
 		return 0, "no pods from the restart found", nil
 	}
 	return restarts, "", nil
@@ -1001,10 +1161,10 @@ func isSource(image, source string) bool {
 	return err == nil && p.Canonical() == source
 }
 
-// fromRestart reports whether a pod was created by the restart at restartedAt or a later one. Another rollout can
-// restart the same Deployment while this one soaks, and admission gives those pods this rollout's image too.
-func fromRestart(pod *corev1.Pod, restartedAt string) bool {
-	v := pod.Annotations[v1alpha1.AnnotationRestartedAt]
+// restartedSince reports whether a pod or pod template has the restart at restartedAt or a later one. Another rollout
+// can restart the same Deployment while this one soaks, and admission gives those pods this rollout's image too.
+func restartedSince(annotations map[string]string, restartedAt string) bool {
+	v := annotations[v1alpha1.AnnotationRestartedAt]
 	if v == restartedAt {
 		return true
 	}

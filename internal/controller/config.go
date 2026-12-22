@@ -20,7 +20,7 @@ const (
 type Config struct {
 	Mode string
 
-	// Platforms every patch must cover, such as linux/amd64.
+	// Platforms to patch, such as linux/amd64. A patch must cover every one of them that its source has.
 	Platforms []string
 	// InsecureRegistries are reached over plain HTTP.
 	InsecureRegistries []string

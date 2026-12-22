@@ -51,14 +51,14 @@ type RolloutWorkload struct {
 	Kind string `json:"kind,omitempty"`
 	Name string `json:"name"`
 	UID  string `json:"uid"`
-	// Generation is the Deployment generation after the controller's restart. A higher generation means a team deployed.
+	// Generation is the Deployment generation when the controller decided to restart it.
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
-	// TemplateHash is a hash of the pod template after the controller's restart. A different template means a
+	// TemplateHash is a hash of the pod template, without the restart annotation, when the controller restarted it. A different template means a
 	// team deployed; scaling (an HPA changing replicas) changes the generation but not the template.
 	// +optional
 	TemplateHash string `json:"templateHash,omitempty"`
-	// RestartedAt is the value the controller set on the restart annotation.
+	// RestartedAt is the value for the restart annotation. It's saved here before it's written to the Deployment.
 	// +optional
 	RestartedAt string `json:"restartedAt,omitempty"`
 	// RestartBaseline is the total container restart count when the pods became ready.
@@ -94,6 +94,10 @@ type PatchRolloutStatus struct {
 	// ApprovedBy is the PatchApproval or policy that approved the candidate.
 	// +optional
 	ApprovedBy string `json:"approvedBy,omitempty"`
+	// BackOutBy is the Deployment whose copa.sh/fail-rollout=true this rollout handled. The same request doesn't
+	// back out the patch that recovery restored. Cleared when the team removes the annotation.
+	// +optional
+	BackOutBy string `json:"backOutBy,omitempty"`
 	// Restored is what recovery put back: a patch ref or the fallback.
 	// +optional
 	Restored string `json:"restored,omitempty"`

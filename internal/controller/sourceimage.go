@@ -150,6 +150,9 @@ func (r *SourceImageReconciler) Reconcile(ctx context.Context, req reconcile.Req
 	case si.Status.Current != nil && ref == nil && catalogErr != nil:
 		cond.Reason = "Unverified"
 		cond.Message = trimMessage(fmt.Sprintf("%s no longer verifies; not offered to new namespaces: %v", si.Status.Current.Tag, catalogErr))
+	case si.Status.Current != nil && ref == nil && len(r.Config.PublicKey) > 0:
+		cond.Reason = "Unverified"
+		cond.Message = si.Status.Current.Tag + " isn't in the patched repository anymore; not offered to new namespaces"
 	case si.Status.Current != nil:
 		cond.Status, cond.Reason = metav1.ConditionTrue, "Patched"
 		cond.Message = si.Status.Current.Tag
@@ -333,28 +336,43 @@ func (r *SourceImageReconciler) ensureRollouts(ctx context.Context, si *v1alpha1
 			return err
 		}
 		for ref := range refs {
-			if e := sw.Entry(ref); e != nil && e.Selected != nil && e.Selected.Digest == cur.Digest {
+			e := sw.Entry(ref)
+			if e != nil && e.Selected != nil && e.Selected.Digest == cur.Digest {
 				continue
 			}
 			var ros v1alpha1.PatchRolloutList
 			if err := r.List(ctx, &ros, client.InNamespace(ns), client.MatchingLabels{LabelSource: imageref.ObjectName(ref)}); err != nil {
 				return err
 			}
-			skip := false
+			skip, attempts := false, 0
 			for _, ro := range ros.Items {
-				// One rollout at a time per source, and never retry a candidate that already ran here.
+				// One rollout at a time per source, and never retry a candidate that failed here.
 				// Deleting a failed PatchRollout allows a retry.
-				if !ro.Status.Phase.Terminal() || ro.Spec.Candidate.Digest == cur.Digest {
+				if !ro.Status.Phase.Terminal() {
 					skip = true
 					break
 				}
+				if ro.Spec.Candidate.Digest != cur.Digest {
+					continue
+				}
+				// One that succeeded runs again only if the reference moved to other content and back. Otherwise
+				// this is an older patch whose successor stopped verifying, and going back would be a downgrade.
+				if ro.Status.Phase != v1alpha1.RolloutSucceeded || e == nil || e.SourceDigest == si.Spec.Digest {
+					skip = true
+					break
+				}
+				attempts++
 			}
 			if skip {
 				continue
 			}
+			key := ns + "/" + ref + "@" + cur.Digest
+			if attempts > 0 {
+				key += fmt.Sprintf("#%d", attempts) // its own name, so approvals of the earlier rollout don't count
+			}
 			ro := &v1alpha1.PatchRollout{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      imageref.ObjectName(ns+"/"+ref+"@"+cur.Digest, path.Base(si.Spec.Repository), fmt.Sprintf("r%d", cur.Revision)),
+					Name:      imageref.ObjectName(key, path.Base(si.Spec.Repository), fmt.Sprintf("r%d", cur.Revision)),
 					Namespace: ns,
 					Labels: map[string]string{
 						LabelSource:               imageref.ObjectName(ref),

@@ -66,7 +66,7 @@ type PatchRef struct {
 	// Revision number of this patch for its source tag.
 	// +optional
 	Revision int `json:"revision,omitempty"`
-	// Platforms that were patched. Every platform in the index was patched.
+	// Platforms in the index. One that had nothing to fix is the source image itself: both digests are equal.
 	// +optional
 	Platforms []PlatformPatch `json:"platforms,omitempty"`
 }

@@ -118,7 +118,7 @@ Builds aren't reproducible. Distro repositories move, so building the same sourc
 ## Platforms
 A multi-platform index points to one image per platform. Copa can patch every platform in one run, but it needs QEMU emulation for platforms other than the host's, which means a privileged binfmt setup on the builder nodes. It also copies platforms without a report into the result unpatched.
 
-Instead, run one build Job per platform, each on a node of that platform, and have the verify Job assemble the index. Only patched platforms go into the index. If the builder can't patch a platform the cluster's nodes run, the patch doesn't become a candidate. A node on that platform could otherwise pull an unpatched image, or fail to pull at all.
+Instead, run one build Job per platform, each on a node of that platform, and have the verify Job assemble the index. Only patched platforms, and platforms whose source has nothing to fix, go into the index. If the builder can't patch a platform the cluster's nodes run, the patch doesn't become a candidate. A node on that platform could otherwise pull an unpatched image, or fail to pull at all.
 
 This also sidesteps a Copa bug: in a multi-platform run, every platform's VEX document goes to the same `-o` path, so the file ends up describing one platform (issue #1732). With one Job per platform, each Job writes its own VEX.
 
@@ -150,7 +150,7 @@ If every platform passes, it assembles an index from the patched platform images
 
 - the source index digest and the source digest for each platform
 - the patched index digest and the patched digest for each platform
-- which platforms were patched. Every platform in the index was patched, because unpatched platforms aren't included
+- which platforms were patched. One with nothing to fix has the same source and patched digest. A platform that needed fixes and didn't get them isn't included
 - the digests of the scan reports, the Trivy database version, and the VEX documents
 - the package versions installed, and the Copa and BuildKit versions used
 
@@ -163,7 +163,7 @@ Copa doesn't produce any of this today. It writes an unsigned `BaseImage` label 
 # Where builds run
 Builders run in a non-production cluster, on the dedicated node pool above. That cluster builds patches for the source images its own opted-in workloads use.
 
-Production clusters run the controller and admission, but no builders. Their controllers look for signed patches in `patched/*` and roll them out. Production then only runs patches that were already built and soaked in non-production, and it never hosts untrusted build work or push identities.
+Production clusters run the controller and admission, but no builders. Their controllers look for signed patches in `patched/*` and roll them out. Production then only runs patches that were already built and soaked in non-production, and it never hosts untrusted build work or push identities. The prototype doesn't check the soak part yet: a consumer sees a patch as soon as it is signed.
 
 If a production cluster runs a source image that no non-production cluster runs, the controller reports it as a gap. The first release doesn't build for it. Later, production controllers could publish their source inventory for the builder cluster to pick up.
 
