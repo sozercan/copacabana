@@ -66,8 +66,11 @@ type RolloutWorkload struct {
 	RestartBaseline *int32 `json:"restartBaseline,omitempty"`
 	// ReadySince is when every new pod was ready and running the expected image.
 	// +optional
-	ReadySince *metav1.Time  `json:"readySince,omitempty"`
-	Phase      WorkloadPhase `json:"phase"`
+	ReadySince *metav1.Time `json:"readySince,omitempty"`
+	// UnavailableSince is when the workload was last seen dropping below its desired replicas during the soak.
+	// +optional
+	UnavailableSince *metav1.Time  `json:"unavailableSince,omitempty"`
+	Phase            WorkloadPhase `json:"phase"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }

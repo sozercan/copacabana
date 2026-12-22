@@ -37,7 +37,8 @@ flowchart TB
 ```
 
 A `PatchRollout` moves through these phases. A team can back out at any point, including after `Succeeded`, by
-annotating a Deployment with `copa.sh/fail-rollout`.
+annotating a Deployment with `copa.sh/fail-rollout`: `true`, or the name of one `PatchRollout`. While `true` is there,
+later rollouts for that Deployment's images wait in `AwaitingApproval`. Remove it to let them continue.
 
 ```mermaid
 stateDiagram-v2
@@ -52,7 +53,7 @@ stateDiagram-v2
   Succeeded --> RollingBack: team back-out
   RollingBack --> RolledBack: previous patch or<br/>pinned source running
   RollingBack --> RecoveryFailed
-  AwaitingApproval --> RolledBack: cancelled
+  AwaitingApproval --> RolledBack: cancelled by name
   RolledBack --> [*]
   Succeeded --> [*]
 ```
@@ -99,6 +100,7 @@ kubectl get patchbuilds -n copa-builder
 kubectl get patchrollouts -A
 PATH=$PWD/hack:$PATH kubectl copa approve -n demo-prod --all
 kubectl -n demo-dev annotate deploy web copa.sh/fail-rollout=true     # team back-out
+kubectl -n demo-dev annotate deploy web copa.sh/fail-rollout-         # accept later patches again
 kubectl annotate sourceimage <name> copa.sh/rebuild=now               # rescan now
 kubectl annotate sourceimage <name> copa.sh/rebuild=force             # new revision even without new fixes
 KCTX=kind-copa RESTART=true hack/uninstall.sh                         # remove copa, moving workloads back to sources
@@ -129,7 +131,7 @@ Demo timings are short (`--healthy-for=30s --soak=2m`); see `config/manager/cont
   targets outside `patched/*` that aren't digest-pinned or the recorded fallback.
 - Scan, build (rootless BuildKit in a pod on the tainted builder node), verify and promotion of
   `nginx:1.25.3-alpine` (74 fixable OS CVEs) in about 25 seconds.
-- Copa kept all 8 source layers and appended 2; the only config change was the `BaseImage` label.
+- Copa kept all 8 source layers and appended 2; the only config changes were the labels Copa sets (`BaseImage`, and `sh.copa.patch.*` in newer versions).
 - Automatic approval in `demo-dev`, `PatchApproval` in `demo-prod`, bounded restarts, runtime `imageID` check,
   soak, `Succeeded`.
 - Team back-out after success: the first patch rolled back to the pinned source digest, pods replaced and
@@ -154,6 +156,9 @@ Scripts in `hack/edge/` (start with `setup.sh`) and the forged-patch tool in `ha
 | Recreate strategy, no readiness probe | `Ineligible`, not restarted; new pods still swapped at admission |
 | Init container pinning the source by digest | Separate rollout for the digest reference; init container swapped |
 | Back-out requested from a Deployment the rollout never tracked | Honored; that Deployment's admitted pods are restarted onto the restored image |
+| Two patched images in one Deployment | Restarted by one rollout at a time; each rollout checks only its own containers |
+| Scale up, or to zero, during the soak | Not a failure. Short of replicas for longer than `--rollout-deadline`: rolled back |
+| `copa.sh/fail-rollout=true` left over from an earlier back-out | Next rollout is held with a message, and continues once it's removed |
 | Back-out of a tag while a digest reference of the same source keeps its patch | Tag users get the pinned source; digest users keep the patch |
 | Tag moved to a new digest | New SourceImage, build and rollout; old SourceImage `Unused`; pods created in between get the last verified patch of the old digest |
 | Image with no OS packages (`pause`) | `Gap`: "no OS packages detected" |

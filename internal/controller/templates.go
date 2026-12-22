@@ -62,9 +62,12 @@ func optedInTemplates(ctx context.Context, c client.Client, ns string) ([]podTem
 	return out, nil
 }
 
-// templateHash identifies a Deployment's pod template, so a team deploy can be told apart from scaling.
+// templateHash identifies a Deployment's pod template, so a team deploy can be told apart from scaling. It leaves
+// out the restart annotation: a restart, by another rollout or by a person, doesn't change what the pods run.
 func templateHash(d *appsv1.Deployment) string {
-	raw, _ := json.Marshal(d.Spec.Template)
+	t := d.Spec.Template.DeepCopy()
+	delete(t.Annotations, v1alpha1.AnnotationRestartedAt)
+	raw, _ := json.Marshal(t)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:8])
 }

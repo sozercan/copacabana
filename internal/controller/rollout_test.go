@@ -97,22 +97,22 @@ func TestFailRequestedByUntrackedDeployment(t *testing.T) {
 	ro := rollout()
 	ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "tracked", UID: "u1", Phase: v1alpha1.WorkloadHealthy}}
 
-	if who, err := r.failRequested(ctx, ro); err != nil || who != "" {
+	if who, _, err := r.failRequested(ctx, ro); err != nil || who != "" {
 		t.Fatalf("no annotation: got %q, %v", who, err)
 	}
 	late.Annotations = map[string]string{v1alpha1.AnnotationFailRollout: "some-other-rollout"}
 	if err := r.Update(ctx, late); err != nil {
 		t.Fatal(err)
 	}
-	if who, _ := r.failRequested(ctx, ro); who != "" {
+	if who, _, _ := r.failRequested(ctx, ro); who != "" {
 		t.Fatalf("annotation for another rollout should be ignored, got %q", who)
 	}
 	late.Annotations[v1alpha1.AnnotationFailRollout] = "true"
 	if err := r.Update(ctx, late); err != nil {
 		t.Fatal(err)
 	}
-	if who, _ := r.failRequested(ctx, ro); who != "deployment/late" {
-		t.Fatalf("got %q, want deployment/late", who)
+	if who, named, _ := r.failRequested(ctx, ro); who != "deployment/late" || named {
+		t.Fatalf("got %q, named %v; want deployment/late, not named", who, named)
 	}
 }
 
@@ -171,6 +171,20 @@ func TestTeamDeployedIgnoresScaling(t *testing.T) {
 	}
 }
 
+// Another rollout restarting the Deployment, or kubectl rollout restart, doesn't change what the pods run.
+func TestTeamDeployedIgnoresRestarts(t *testing.T) {
+	d := optedIn("web", "u1")
+	w := &v1alpha1.RolloutWorkload{TemplateHash: templateHash(d)}
+	d.Spec.Template.Annotations = map[string]string{v1alpha1.AnnotationRestartedAt: "2026-01-01T00:00:00Z"}
+	if teamDeployed(d, w) {
+		t.Fatal("restart counted as a team deploy")
+	}
+	d.Spec.Template.Annotations["team"] = "x"
+	if !teamDeployed(d, w) {
+		t.Fatal("other annotation change not detected")
+	}
+}
+
 // Parallel reconciles must not hand out more restart slots than the limit, even before statuses are written.
 func TestReserveRestartLimit(t *testing.T) {
 	r := newRolloutReconciler(t)
@@ -183,7 +197,7 @@ func TestReserveRestartLimit(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if ok, err := r.reserveRestart(ctx, fmt.Sprintf("u%d", i)); err == nil && ok {
+			if ok, err := r.reserveRestart(ctx, rollout(), fmt.Sprintf("u%d", i)); err == nil && ok {
 				mu.Lock()
 				got++
 				mu.Unlock()

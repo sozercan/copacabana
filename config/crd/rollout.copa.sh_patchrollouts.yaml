@@ -180,6 +180,11 @@ spec:
                       type: string
                     uid:
                       type: string
+                    unavailableSince:
+                      description: UnavailableSince is when the workload was last
+                        seen dropping below its desired replicas during the soak.
+                      format: date-time
+                      type: string
                   required:
                   - name
                   - phase

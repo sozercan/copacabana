@@ -264,7 +264,7 @@ During an incident, `helm rollback` or `kubectl rollout undo` doesn't remove the
 
 To drop the patch right away, the team removes the `copa.sh/rollout` label from the pod template and deploys. Admission skips those pods. The controller treats this as an opt-out and reports the workload as unpatched.
 
-To go back to the previous patch instead, the team asks the controller to fail the rollout for their group, at first through platform on-call and later through an annotation on the Deployment.
+To go back to the previous patch instead, the team asks the controller to fail the rollout for their group, at first through platform on-call and later through an annotation on the Deployment. The annotation holds later patches for that Deployment's images until the team removes it.
 
 Document both in the team onboarding guide before the pilot starts.
 

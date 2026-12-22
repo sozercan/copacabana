@@ -17,7 +17,8 @@ const (
 	AnnotationSwapped = "copa.sh/swapped"
 	// AnnotationSwapListGeneration is written by admission with the SwapList generation it used.
 	AnnotationSwapListGeneration = "copa.sh/swaplist-generation"
-	// AnnotationFailRollout lets a team fail the current rollout for its group during an incident.
+	// AnnotationFailRollout lets a team fail the current rollout for its group during an incident. The value is
+	// "true" or a PatchRollout name. "true" holds later rollouts until it's removed.
 	AnnotationFailRollout = "copa.sh/fail-rollout"
 	// AnnotationRestartedAt is the annotation kubectl rollout restart uses.
 	AnnotationRestartedAt = "kubectl.kubernetes.io/restartedAt"
