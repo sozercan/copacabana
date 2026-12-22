@@ -16,23 +16,27 @@ $K delete mutatingadmissionpolicy copa-image-swap --ignore-not-found
 # Stop the controller before touching workloads so it doesn't start new rollouts or recoveries.
 $K -n copa-system scale deploy/copa-rollout-controller --replicas=0 2>/dev/null || true
 
-# Pods still running a patched image, as namespace/owner-kind/owner-name.
+# Pods still running a patched image, as namespace/owner-kind/owner-name. A ReplicaSet counts as its Deployment only
+# if one controls it.
 patched_owners() {
-  $K get pods -A -o json | python3 -c '
+  $K get pods,replicasets.apps -A -o json | python3 -c '
 import json, sys
 prefix = sys.argv[1]
+def owner(o):
+    return next(((r["kind"], r["name"]) for r in o["metadata"].get("ownerReferences", []) if r.get("controller")), None)
+items = json.load(sys.stdin)["items"]
+sets = {(o["metadata"]["namespace"], o["metadata"]["name"]): owner(o) for o in items if o["kind"] == "ReplicaSet"}
 seen = set()
-for p in json.load(sys.stdin)["items"]:
-    if p["metadata"].get("deletionTimestamp"):
+for p in items:
+    if p["kind"] != "Pod" or p["metadata"].get("deletionTimestamp"):
         continue  # old pods still terminating after a restart
     imgs = [c["image"] for c in p["spec"].get("containers", []) + p["spec"].get("initContainers", [])]
     if not any(i.startswith(prefix) for i in imgs):
         continue
     ns = p["metadata"]["namespace"]
-    refs = p["metadata"].get("ownerReferences", [])
-    kind, name = (refs[0]["kind"], refs[0]["name"]) if refs else ("Pod", p["metadata"]["name"])
+    kind, name = owner(p) or ("Pod", p["metadata"]["name"])
     if kind == "ReplicaSet":
-        kind, name = "Deployment", name.rsplit("-", 1)[0]
+        kind, name = sets.get((ns, name)) or (kind, name)
     seen.add(f"{ns}/{kind}/{name}")
 print("\n".join(sorted(seen)))' "$PREFIX"
 }

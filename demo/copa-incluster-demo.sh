@@ -47,6 +47,8 @@ watch_until() {
   pkill -P $pid 2>/dev/null; kill $pid 2>/dev/null; builtin wait $pid 2>/dev/null
   sleep "$PAUSE"
 }
+# The narration below is only true if the step before it worked.
+expect() { [[ $2 =~ ^($3)$ ]] || { echo "demo stopped: $1 is '$2', expected $3" >&2; exit 1; }; }
 phase() { kubectl get patchrollouts -n "$1" -o jsonpath='{.items[0].status.phase}' 2>/dev/null; }
 
 clear
@@ -86,6 +88,7 @@ say "Once the apps are deployed, the controller finds their image and runs three
 run "kubectl apply -f app-dev.yaml -f app-prod.yaml"
 watch_until "kubectl get patchbuilds -n copa-builder --watch" \
   "kubectl get patchbuilds -n copa-builder -o jsonpath='{.items[*].status.phase}' | grep -qE 'Promoted|Failed'"
+expect "the build" "$(kubectl get patchbuilds -n copa-builder -o jsonpath='{.items[0].status.phase}')" Promoted
 say "The verify Job checked that the original layers are untouched, the fixes are really there," \
     "and that nothing new is vulnerable. Then it published the patch as revision 1:"
 run "kubectl get sourceimages"
@@ -108,6 +111,8 @@ say "shop-dev approves automatically. shop-prod waits for a person." \
     "pods must become healthy, stay healthy, and survive a soak period."
 watch_until "kubectl get patchrollouts -n shop-dev --watch" \
   "[[ \$(phase shop-dev) =~ ^(Succeeded|RolledBack|RecoveryFailed)\$ ]]"
+
+expect "the shop-dev rollout" "$(phase shop-dev)" Succeeded
 
 # ---------------------------------------------------------------------------------------------------------
 step "What actually changed?"
@@ -156,6 +161,8 @@ run "kubectl copa approve -n shop-prod --all"
 watch_until "kubectl get patchrollouts -n shop-prod --watch" \
   "[[ \$(phase shop-prod) =~ ^(Succeeded|RolledBack|RecoveryFailed)\$ ]]"
 
+expect "the shop-prod rollout" "$(phase shop-prod)" Succeeded
+
 # ---------------------------------------------------------------------------------------------------------
 step "Undo"
 say "Something looks wrong in shop-dev? The team backs the patch out with one annotation." \
@@ -163,6 +170,7 @@ say "Something looks wrong in shop-dev? The team backs the patch out with one an
 run "kubectl annotate deploy web -n shop-dev copa.sh/fail-rollout=true"
 watch_until "kubectl get patchrollouts -n shop-dev --watch" \
   "[[ \$(phase shop-dev) =~ ^(RolledBack|RecoveryFailed)\$ ]]"
+expect "the shop-dev rollout" "$(phase shop-dev)" RolledBack
 say "shop-dev is back on the original image, pinned to its digest. shop-prod keeps its patch:"
 run "kubectl get pods -A -l app=web -o custom-columns='NAMESPACE:.metadata.namespace,IMAGE:.spec.containers[0].image'"
 
