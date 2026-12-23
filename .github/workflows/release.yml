@@ -1,0 +1,43 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # create the release
+      packages: write # push images
+    env:
+      IMAGE_REGISTRY: ghcr.io/${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Push images
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          make images
+      - name: Create the release
+        run: |
+          args=(--verify-tag --generate-notes)
+          case $TAG in *-*) args+=(--prerelease) ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${args[@]}" --notes "Images (linux/amd64):
+          - \`$IMAGE_REGISTRY/copa/copa-rollout-controller:$TAG\`
+          - \`$IMAGE_REGISTRY/copa/copa-worker:$TAG\`"

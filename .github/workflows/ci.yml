@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # release.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -34,3 +36,34 @@ jobs:
       - run: go test -race ./...
       - name: Shell scripts
         run: git ls-files -z '*.sh' hack/kubectl-copa | grep -zv demo-magic.sh | xargs -0 shellcheck -S error
+
+  # Builds both images, installs everything on kind, and patches a real image.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install crane
+        run: go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
+      - name: Allow rootless BuildKit
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: make kind
+      - run: make deploy
+      - run: make demo
+      - run: make e2e
+      - name: Cluster state
+        if: failure()
+        run: |
+          set +e
+          kubectl get nodes,pods -A -o wide
+          kubectl get sourceimages,patchbuilds,patchrollouts,swaplists -A -o yaml
+          kubectl get events -A --sort-by=.lastTimestamp | tail -n 100
+          kubectl -n copa-system logs -l app=copa-rollout-controller --tail=200 --prefix
+          for ns in copa-builder copa-verifier; do
+            kubectl -n "$ns" logs -l copa.sh/stage --all-containers --tail=100 --prefix
+          done
