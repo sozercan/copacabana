@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 236" role="img" aria-labelledby="t d"><title id="t">What changes and what does not</title><desc id="d">The Deployment and Git keep nginx:1.25.3. When a pod starts, Kubernetes admission looks the image up in the namespace swap list and changes it to the patched image, pinned by digest.</desc><style>
+.bg{fill:#faf8f3}.card{fill:#fff;stroke:#ddd7c9}.ink{fill:#1c2830}.mut{fill:#5d6a72}.acc{fill:#0b7a75}.warn{fill:#b4512f}
+.line{stroke:#8b979d;fill:none}.aline{stroke:#0b7a75;fill:none}.wline{stroke:#b4512f;fill:none}.sline{stroke:#ddd7c9;fill:none}
+.tint{fill:#e3f1ee;stroke:#0b7a75}.wtint{fill:#fbeae2;stroke:#d89272}.ah{fill:#8b979d}.aah{fill:#0b7a75}.wah{fill:#b4512f}
+@media(prefers-color-scheme:dark){
+.bg{fill:#12181c}.card{fill:#1a2227;stroke:#303c43}.ink{fill:#e9eef0}.mut{fill:#9dabb3}.acc{fill:#5cd0c4}.warn{fill:#f0a183}
+.line{stroke:#6d7b83}.aline{stroke:#5cd0c4}.wline{stroke:#f0a183}.sline{stroke:#303c43}
+.tint{fill:#12302e;stroke:#5cd0c4}.wtint{fill:#35221b;stroke:#a8694f}.ah{fill:#6d7b83}.aah{fill:#5cd0c4}.wah{fill:#f0a183}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}</style><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0L8 4L0 8z"/></marker><marker id="b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="aah" d="M0 0L8 4L0 8z"/></marker><marker id="w" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="wah" d="M0 0L8 4L0 8z"/></marker></defs><rect x="0" y="0" width="960" height="236" rx="16" class="bg" stroke-width="0"/>
+<rect x="32" y="58" width="250" height="118" rx="10" class="card" stroke-width="1.2"/><text x="48" y="87" class="ink" font-size="16" font-weight="650" text-anchor="start">Your Deployment</text>
+<text x="48" y="112" class="ink m" font-size="15" font-weight="500" text-anchor="start">nginx:1.25.3</text>
+<text x="48" y="136" class="mut" font-size="13" font-weight="400" text-anchor="start">same in Git, before and after</text>
+<text x="48" y="156" class="mut" font-size="13" font-weight="400" text-anchor="start">no pull request</text>
+<path d="M284 117H352" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<text x="318" y="104" class="mut" font-size="12.5" font-weight="400" text-anchor="middle">pod starts</text>
+<rect x="356" y="58" width="250" height="118" rx="10" class="tint" stroke-width="1.2"/><text x="372" y="87" class="acc" font-size="16" font-weight="650" text-anchor="start">Kubernetes admission</text>
+<text x="372" y="112" class="mut" font-size="13.5" font-weight="400" text-anchor="start">looks nginx:1.25.3 up in</text>
+<text x="372" y="132" class="mut" font-size="13.5" font-weight="400" text-anchor="start">the namespace’s swap list,</text>
+<text x="372" y="152" class="mut" font-size="13.5" font-weight="400" text-anchor="start">then changes the image</text>
+<path d="M608 117H674" class="aline" stroke-width="1.8" marker-end="url(#b)"/>
+<rect x="678" y="58" width="250" height="118" rx="10" class="card" stroke-width="1.2"/><text x="694" y="87" class="ink" font-size="16" font-weight="650" text-anchor="start">The pod that runs</text>
+<text x="694" y="112" class="ink m" font-size="14" font-weight="500" text-anchor="start">patched/nginx@sha256:…</text>
+<text x="694" y="136" class="mut" font-size="13" font-weight="400" text-anchor="start">pinned to one exact image,</text>
+<text x="694" y="156" class="mut" font-size="13" font-weight="400" text-anchor="start">with a note of what it replaced</text>
+<text x="32" y="36" class="ink" font-size="17" font-weight="700" text-anchor="start">What changes, and what doesn’t</text>
+<text x="480" y="212" class="mut" font-size="13.5" font-weight="400" text-anchor="middle">No entry in the list, or no opt-in label? The pod starts exactly as written.</text>
+</svg>

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 494" role="img" aria-labelledby="t d"><title id="t">How copacabana works</title><desc id="d">Build once per image: find, scan, patch, then verify and sign into your registry. Roll out per namespace: approve, swap, restart, watch. If a patch is unhealthy or a team undoes it, the last good image comes back.</desc><style>
+.bg{fill:#faf8f3}.card{fill:#fff;stroke:#ddd7c9}.ink{fill:#1c2830}.mut{fill:#5d6a72}.acc{fill:#0b7a75}.warn{fill:#b4512f}
+.line{stroke:#8b979d;fill:none}.aline{stroke:#0b7a75;fill:none}.wline{stroke:#b4512f;fill:none}.sline{stroke:#ddd7c9;fill:none}
+.tint{fill:#e3f1ee;stroke:#0b7a75}.wtint{fill:#fbeae2;stroke:#d89272}.ah{fill:#8b979d}.aah{fill:#0b7a75}.wah{fill:#b4512f}
+@media(prefers-color-scheme:dark){
+.bg{fill:#12181c}.card{fill:#1a2227;stroke:#303c43}.ink{fill:#e9eef0}.mut{fill:#9dabb3}.acc{fill:#5cd0c4}.warn{fill:#f0a183}
+.line{stroke:#6d7b83}.aline{stroke:#5cd0c4}.wline{stroke:#f0a183}.sline{stroke:#303c43}
+.tint{fill:#12302e;stroke:#5cd0c4}.wtint{fill:#35221b;stroke:#a8694f}.ah{fill:#6d7b83}.aah{fill:#5cd0c4}.wah{fill:#f0a183}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}</style><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0L8 4L0 8z"/></marker><marker id="b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="aah" d="M0 0L8 4L0 8z"/></marker><marker id="w" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="wah" d="M0 0L8 4L0 8z"/></marker></defs><rect x="0" y="0" width="960" height="494" rx="16" class="bg" stroke-width="0"/>
+<text x="32" y="40" class="ink" font-size="17" font-weight="700" text-anchor="start">Build a patch you can check</text>
+<text x="32" y="61" class="mut" font-size="13.5" font-weight="400" text-anchor="start">once per image, however many teams use it</text>
+<rect x="32" y="78" width="206" height="92" rx="10" class="card" stroke-width="1.2"/><text x="48" y="107" class="ink" font-size="16" font-weight="650" text-anchor="start">Find</text><text x="48" y="131" class="mut" font-size="13.5" font-weight="400" text-anchor="start">which images opted-in</text><text x="48" y="150" class="mut" font-size="13.5" font-weight="400" text-anchor="start">workloads really use</text>
+<rect x="262" y="78" width="206" height="92" rx="10" class="card" stroke-width="1.2"/><text x="278" y="107" class="ink" font-size="16" font-weight="650" text-anchor="start">Scan</text><text x="278" y="131" class="mut" font-size="13.5" font-weight="400" text-anchor="start">which OS packages</text><text x="278" y="150" class="mut" font-size="13.5" font-weight="400" text-anchor="start">have a fix waiting</text>
+<rect x="492" y="78" width="206" height="92" rx="10" class="card" stroke-width="1.2"/><text x="508" y="107" class="ink" font-size="16" font-weight="650" text-anchor="start">Patch</text><text x="508" y="131" class="mut" font-size="13.5" font-weight="400" text-anchor="start">Copa adds a layer with</text><text x="508" y="150" class="mut" font-size="13.5" font-weight="400" text-anchor="start">the updated packages</text>
+<rect x="722" y="78" width="206" height="92" rx="10" class="tint" stroke-width="1.2"/><text x="738" y="107" class="acc" font-size="16" font-weight="650" text-anchor="start">Verify and sign</text><text x="738" y="131" class="mut" font-size="13.5" font-weight="400" text-anchor="start">a separate job checks it</text><text x="738" y="150" class="mut" font-size="13.5" font-weight="400" text-anchor="start">before anyone can use it</text>
+<path d="M240 124H260" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M470 124H490" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M700 124H720" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M825 172V212" class="aline" stroke-width="1.8" marker-end="url(#b)"/>
+<rect x="622" y="214" width="306" height="46" rx="10" class="card" stroke-width="1.2"/>
+<text x="775" y="243" class="ink" font-size="14.5" font-weight="600" text-anchor="middle">your registry: patch + signature</text>
+<path d="M620 237H135V318" class="aline" stroke-width="1.8" marker-end="url(#b)"/>
+<text x="170" y="288" class="ink" font-size="17" font-weight="700" text-anchor="start">Roll it out</text>
+<text x="170" y="309" class="mut" font-size="13.5" font-weight="400" text-anchor="start">at each namespace’s own pace</text>
+<rect x="32" y="326" width="206" height="92" rx="10" class="card" stroke-width="1.2"/><text x="48" y="355" class="ink" font-size="16" font-weight="650" text-anchor="start">Approve</text><text x="48" y="379" class="mut" font-size="13.5" font-weight="400" text-anchor="start">by a person, or always,</text><text x="48" y="398" class="mut" font-size="13.5" font-weight="400" text-anchor="start">if the namespace says so</text>
+<rect x="262" y="326" width="206" height="92" rx="10" class="card" stroke-width="1.2"/><text x="278" y="355" class="ink" font-size="16" font-weight="650" text-anchor="start">Swap</text><text x="278" y="379" class="mut" font-size="13.5" font-weight="400" text-anchor="start">new pods start with the</text><text x="278" y="398" class="mut" font-size="13.5" font-weight="400" text-anchor="start">patched image instead</text>
+<rect x="492" y="326" width="206" height="92" rx="10" class="card" stroke-width="1.2"/><text x="508" y="355" class="ink" font-size="16" font-weight="650" text-anchor="start">Restart</text><text x="508" y="379" class="mut" font-size="13.5" font-weight="400" text-anchor="start">a few Deployments at</text><text x="508" y="398" class="mut" font-size="13.5" font-weight="400" text-anchor="start">a time, never all at once</text>
+<rect x="722" y="326" width="206" height="92" rx="10" class="card" stroke-width="1.2"/><text x="738" y="355" class="ink" font-size="16" font-weight="650" text-anchor="start">Watch</text><text x="738" y="379" class="mut" font-size="13.5" font-weight="400" text-anchor="start">healthy for long enough?</text><text x="738" y="398" class="mut" font-size="13.5" font-weight="400" text-anchor="start">then it stays</text>
+<path d="M240 372H260" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M470 372H490" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M700 372H720" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M825 420V452H365V422" class="wline" stroke-width="1.8" marker-end="url(#w)" stroke-dasharray="5 5"/>
+<text x="595" y="474" class="warn" font-size="13.5" font-weight="600" text-anchor="middle">not healthy, or a team says undo: back to the last good image</text>
+</svg>

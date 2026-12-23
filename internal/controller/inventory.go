@@ -46,12 +46,18 @@ type InventoryReconciler struct {
 	mu     sync.Mutex
 	cache  map[string]cachedResolve
 	public map[string]cachedPublic
+	exact  map[string]cachedExact // by canonical reference
 }
 
 type cachedResolve struct {
 	at  time.Time
 	res *registry.Resolved
 	err error
+}
+
+type cachedExact struct {
+	at    time.Time
+	exact bool
 }
 
 type cachedPublic struct {
@@ -163,7 +169,7 @@ func (r *InventoryReconciler) Reconcile(ctx context.Context, _ reconcile.Request
 			g = &group{repo: u.parsed.Repository, res: res}
 			groups[gk] = g
 		}
-		if imageref.FloatingTag(u.parsed) {
+		if imageref.FloatingTag(u.parsed) && !r.isExact(ctx, u.parsed) {
 			g.floating = append(g.floating, key)
 		} else {
 			g.refs = append(g.refs, key)
@@ -273,6 +279,36 @@ func (r *InventoryReconciler) resolve(ctx context.Context, ref string) (*registr
 	r.cache[ref] = cachedResolve{at: time.Now(), res: res, err: err}
 	r.mu.Unlock()
 	return res, err
+}
+
+// exactTagInterval is how long a decision that a short tag is exact, or isn't, is kept.
+const exactTagInterval = time.Hour
+
+// isExact reports whether a tag that looks floating names one release after all. If the tags can't be listed, the
+// last decision stands, and a tag without one counts as floating.
+func (r *InventoryReconciler) isExact(ctx context.Context, p imageref.Parsed) bool {
+	key := p.Canonical()
+	r.mu.Lock()
+	c := r.exact[key]
+	r.mu.Unlock()
+	if time.Since(c.at) < exactTagInterval {
+		return c.exact
+	}
+	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
+	tags, err := r.Registry.ListTags(ctx, p.Repository)
+	if err != nil {
+		logf.FromContext(ctx).Info("can't list tags", "repository", p.Repository, "error", err.Error())
+		return c.exact
+	}
+	c = cachedExact{at: time.Now(), exact: imageref.ExactTag(p.Tag, tags)}
+	r.mu.Lock()
+	if r.exact == nil {
+		r.exact = map[string]cachedExact{}
+	}
+	r.exact[key] = c
+	r.mu.Unlock()
+	return c.exact
 }
 
 // isPublic caches Registry.Public for the resolve interval, so access changes are picked up as tags are.

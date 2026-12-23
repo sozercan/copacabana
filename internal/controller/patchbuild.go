@@ -416,8 +416,8 @@ func trimMessage(msg string) string {
 		msg = e.Error
 	}
 	msg = strings.TrimSpace(msg)
-	if len(msg) > 600 {
-		msg = msg[:600] + "…"
+	if len(msg) > 600 { // a tool's output usually ends with the reason
+		msg = msg[:100] + " … " + msg[len(msg)-500:]
 	}
 	return msg
 }

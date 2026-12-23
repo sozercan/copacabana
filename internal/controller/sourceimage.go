@@ -232,7 +232,8 @@ func (r *SourceImageReconciler) schedule(ctx context.Context, si *v1alpha1.Sourc
 		si.Status.Fixable = buildFixable(last)
 		switch last.Status.Phase {
 		case v1alpha1.BuildFailed:
-			si.Status.Gap = fmt.Sprintf("%s failed: %s", last.Status.FailedStage, last.Status.Message)
+			retry := last.CreationTimestamp.Add(retryAfter(mine, r.Config.RescanInterval))
+			si.Status.Gap = fmt.Sprintf("%s failed: %s (next try after %s)", last.Status.FailedStage, last.Status.Message, retry.UTC().Format(time.RFC3339))
 		default:
 			if !strings.HasPrefix(si.Status.Gap, gapNoPlatforms) {
 				si.Status.Gap = ""
@@ -251,7 +252,7 @@ func (r *SourceImageReconciler) schedule(ctx context.Context, si *v1alpha1.Sourc
 			}
 			si.Status.Gap = fmt.Sprintf("promoted %s doesn't verify", last.Status.Promoted.Tag)
 		}
-		if !rebuild && !platformsChanged && time.Since(last.CreationTimestamp.Time) < r.Config.RescanInterval {
+		if !rebuild && !platformsChanged && time.Since(last.CreationTimestamp.Time) < retryAfter(mine, r.Config.RescanInterval) {
 			return false, nil
 		}
 	}
@@ -306,6 +307,26 @@ func (r *SourceImageReconciler) schedule(ctx context.Context, si *v1alpha1.Sourc
 		delete(si.Annotations, AnnotationRebuild)
 	}
 	return true, nil
+}
+
+// firstRetry is how long after a failed build the next one starts. The wait doubles with each failure in a row.
+const firstRetry = 10 * time.Minute
+
+// retryAfter returns how long after a source's newest build the next one is due. A failure can be a rate limit or a
+// mirror that's briefly out of step, so it's retried sooner than the rescan interval. An image Copa can't patch soon
+// settles at that interval. builds are newest first.
+func retryAfter(builds []v1alpha1.PatchBuild, rescan time.Duration) time.Duration {
+	if len(builds) == 0 || builds[0].Status.Phase != v1alpha1.BuildFailed {
+		return rescan
+	}
+	wait := firstRetry
+	for _, b := range builds[1:] {
+		if b.Status.Phase != v1alpha1.BuildFailed || wait >= rescan {
+			break
+		}
+		wait *= 2
+	}
+	return min(wait, rescan)
 }
 
 func buildFixable(b *v1alpha1.PatchBuild) *int {

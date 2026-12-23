@@ -45,6 +45,8 @@ Running builders in production clusters. See "Where builds run".
 Updating Git to show the patched image. Git keeps the team's original image, and admission records the swap on each pod.
 
 # Recommendation
+**Update, December 2026:** it's open whether patches should be delivered by admission swaps, as recommended below, or by auto-merged PRs, the fallback at the end of this section. See [pilot.md](pilot.md#open-question).
+
 Move the whole loop into Kubernetes. A controller finds the source images opted-in Deployments use. Short-lived Jobs scan each source and patch it with Copa in an isolated builder node pool. A separate verify step re-scans the result, checks it was built correctly from the source, signs it, and promotes it to the repository that clusters run from. The controller then rolls out approved patches the way the earlier design described: admission swaps the image when a pod is created, and the controller restarts workloads, watches health and rolls back failures.
 
 ```mermaid
@@ -174,7 +176,7 @@ Every patch belongs to the exact source content it patched. The controller resol
 
 The controller writes the image string exactly as the template has it, and admission compares after normalizing both sides. `nginx:1.25.3`, `docker.io/nginx:1.25.3` and `docker.io/library/nginx:1.25.3` are the same image.
 
-Floating tags such as `latest`, `1` or `1.25` aren't eligible in the first release. A team using one of them expects new upstream content, and a swap would pin them to an old source digest. The controller reports those workloads as not eligible.
+Floating tags such as `latest`, `1` or `1.25` aren't eligible in the first release. A two-part version such as `postgres:16.1` is eligible when the repository's other tags show that it names one release. A team using one of them expects new upstream content, and a swap would pin them to an old source digest. The controller reports those workloads as not eligible.
 
 Upstream can also rebuild a fixed-looking tag such as `1.25.3` under the same name. The controller notices the new digest the next time it resolves the tag. It reports the drift, scans and builds from the new digest, and rolls out the result as a new candidate. Until then, pods keep their current patch.
 

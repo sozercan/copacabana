@@ -117,6 +117,33 @@ func FloatingTag(p Parsed) bool {
 	return floatingName[p.Tag] || shortVersion.MatchString(p.Tag)
 }
 
+var (
+	// A tag with a parent version: 16.1, v2.4-alpine, or a release number after a dash, 1-45.
+	twoPartVersion = regexp.MustCompile(`^(v?\d+)([.-]\d+)(-[A-Za-z][A-Za-z0-9._-]*)?$`)
+)
+
+// ExactTag reports whether tag names one release, judging by the repository's other tags. Not every project uses
+// three numbers: postgres:16.1 is a release, while nginx:1.25 moves to each new 1.25.x. A two-part version is exact
+// if the repository also has its shorter form, which is the one that moves, and nothing more specific. Without the
+// shorter form there's no evidence either way, as in a mirror that holds a few tags, and it isn't treated as exact.
+func ExactTag(tag string, tags []string) bool {
+	m := twoPartVersion.FindStringSubmatch(tag)
+	if m == nil {
+		return false
+	}
+	parent, version, variant := m[1], m[1]+m[2], m[3]
+	hasParent := false
+	for _, t := range tags {
+		if t == parent || t == parent+variant {
+			hasParent = true
+		}
+		if rest, ok := strings.CutPrefix(t, version+"."); ok && rest != "" && rest[0] >= '0' && rest[0] <= '9' {
+			return false
+		}
+	}
+	return hasParent
+}
+
 // RepoPath returns the repository path without its registry, such as library/nginx.
 func RepoPath(repository string) string {
 	if i := strings.Index(repository, "/"); i >= 0 {
