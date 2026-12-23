@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
+	"github.com/sozercan/copacabana/internal/imageref"
 	"github.com/sozercan/copacabana/internal/worker"
 )
 
@@ -60,11 +61,25 @@ func saveAs[R any](save func(R) error) func(string) error {
 	}
 }
 
-func required(ref string) error {
+// checkPinned refuses a reference from a worker that isn't pinned by digest in the repository its Job was told to use.
+// Build Jobs run untrusted code: what they name must not change after it's checked, or send the verify Job elsewhere.
+func checkPinned(ref, repository string) error {
 	if ref == "" {
 		return errUnreadable
 	}
+	got, err := imageref.Parse(ref)
+	if err != nil || got.Digest == "" || imageref.Canonical(repository+"@"+got.Digest) != got.Canonical() {
+		return fmt.Errorf("the worker reported %q, which isn't pinned by digest in %s", ref, repository)
+	}
 	return nil
+}
+
+// checkBuild checks what a build Job reports. It has no VEX document if the source had nothing to fix.
+func checkBuild(r worker.BuildResult, staging string) error {
+	if err := checkPinned(r.StagedRef, staging); err != nil || r.VEXRef == "" {
+		return err
+	}
+	return checkPinned(r.VEXRef, staging)
 }
 
 func setBuildPhase(pb *v1alpha1.PatchBuild, phase v1alpha1.BuildPhase, format string, args ...any) {
@@ -132,7 +147,7 @@ func (p *pass) tasks(pb *v1alpha1.PatchBuild) (out []task) {
 	if pb.Status.Phase == v1alpha1.BuildVerifying {
 		return []task{{p.verifyJob(pb), saveAs(func(r v1alpha1.PatchRef) error {
 			pb.Status.Promoted = &r
-			return required(r.Ref)
+			return checkPinned(r.Ref, p.config.patchedRepository(pb.Spec.Repository))
 		})}}
 	}
 	for i := range pb.Status.Platforms {
@@ -152,14 +167,14 @@ func (p *pass) tasks(pb *v1alpha1.PatchBuild) (out []task) {
 					return errors.New(b.Platform + ": no OS packages detected; Copa can only patch OS packages")
 				}
 				b.ReportRef, b.Fixable = r.ReportRef, &r.Fixable
-				return required(r.ReportRef)
+				return checkPinned(r.ReportRef, scan.ReportRepo)
 			})})
 		// Copa publishes nothing when there's nothing to update. The verify Job checks that for itself and puts
 		// the source image in the index.
 		case pb.Status.Phase == v1alpha1.BuildBuilding && b.StagedRef == "" && (b.Fixable == nil || *b.Fixable > 0):
 			out = append(out, task{p.buildJob(pb, b), saveAs(func(r worker.BuildResult) error {
 				b.StagedRef, b.VEXRef = r.StagedRef, r.VEXRef
-				return required(r.StagedRef)
+				return checkBuild(r, p.config.stagingRepository(pb.Spec.Repository))
 			})})
 		}
 	}

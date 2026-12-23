@@ -255,8 +255,12 @@ func upload(ctx context.Context, repo name.Repository, data []byte, mt types.Med
 	return v1.Descriptor{MediaType: mt, Digest: digest, Size: int64(len(data))}, err
 }
 
-// FetchArtifact returns the blob of an artifact, named by digest. It fails if the blob is larger than its kind allows.
+// FetchArtifact returns the blob of an artifact, which must be named by digest. It fails if the blob is larger than its kind allows.
 func (c *Client) FetchArtifact(ctx context.Context, ref string, kind Kind) ([]byte, error) {
+	pinned, err := name.NewDigest(ref, c.nameOptions(ref)...)
+	if err != nil {
+		return nil, err
+	}
 	desc, err := c.Get(ctx, ref)
 	if err != nil {
 		return nil, fmt.Errorf("fetching artifact %s: %w", ref, err)
@@ -269,12 +273,7 @@ func (c *Client) FetchArtifact(ctx context.Context, ref string, kind Kind) ([]by
 		return nil, fmt.Errorf("artifact %s has no blobs", ref)
 	}
 	// Not through desc.Image(), whose layers also follow URLs in the manifest, which can't be trusted yet.
-	repo, _, _ := strings.Cut(ref, "@")
-	digest, err := name.NewDigest(repo+"@"+m.Layers[0].Digest.String(), c.nameOptions(ref)...)
-	if err != nil {
-		return nil, err
-	}
-	layer, err := remote.Layer(digest, options(ctx)...)
+	layer, err := remote.Layer(pinned.Context().Digest(m.Layers[0].Digest.String()), options(ctx)...)
 	if err != nil {
 		return nil, err
 	}

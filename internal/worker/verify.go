@@ -185,6 +185,12 @@ func (w Worker) verifyPlatform(ctx context.Context, task VerifyTask, p v1alpha1.
 		return nil, err
 	}
 	out.record.PatchedDigest = digest.String()
+	// From here on, exactly the image that was just read: a tag could move, and Trivy could pick another one from an index.
+	staged, err := imageref.Parse(p.StagedRef)
+	if err != nil {
+		return nil, err
+	}
+	p.StagedRef = staged.Repository + "@" + digest.String()
 	if err := errors.Join(CheckLayers(src, out.image), CheckConfig(src, out.image)); err != nil {
 		return nil, err
 	}

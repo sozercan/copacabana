@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -93,6 +94,17 @@ func TestVerifyPublishes(t *testing.T) {
 	}
 	if tags, err := reg.ListTags(ctx, host+"/patched"); err != nil || len(tags) != 1 {
 		t.Fatalf("a patch that fails verification was tagged: %v, %v", tags, err)
+	}
+
+	// Trivy gets the image that was checked by digest, even if the build named it by a tag that can move.
+	w.TrivyBin = filepath.Join(t.TempDir(), "trivy")
+	script := "#!/bin/sh\nfor image; do :; done\ncase $image in */staging@" + good + ") exit 3 ;; *) exit 4 ;; esac\n"
+	if err := os.WriteFile(w.TrivyBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	byTag := v1alpha1.PlatformBuild{Platform: "linux/amd64", SourceDigest: source, StagedRef: host + "/staging:good", ReportRef: scan.ReportRef, VEXRef: vex}
+	if _, err := w.verifyPlatform(ctx, VerifyTask{SourceRepository: host + "/src"}, byTag); err == nil || !strings.Contains(err.Error(), "exit status 3") {
+		t.Errorf("Trivy didn't get the pinned image: %v", err)
 	}
 
 	patch, err := verify(good, clean)

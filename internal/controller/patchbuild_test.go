@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
+	"github.com/sozercan/copacabana/internal/worker"
 )
 
 // A Job can show up as complete before its pod does. That isn't an unreadable result.
@@ -101,6 +103,40 @@ func TestVerifyJobsOfOneTagDontOverlap(t *testing.T) {
 	}
 	if p.anotherPublishes(first) {
 		t.Error("a build whose own Job has finished waits for another one")
+	}
+}
+
+// Build Jobs run untrusted code. What they report must be pinned in the staging repository.
+func TestBuildResultMustBePinnedInStaging(t *testing.T) {
+	const staging, repo = "reg:5000/staging/docker.io/library/nginx", "index.docker.io/library/nginx"
+	pinned := staging + "@" + candidateDigest
+	c := newController(t)
+	c.config.StagingPrefix = "reg:5000/staging"
+	for name, tc := range map[string]struct {
+		staged, vex string
+		ok          bool
+	}{
+		"pinned":             {pinned, staging + "@" + otherDigest, true},
+		"pinned, no VEX":     {pinned, "", true},
+		"tag":                {staging + ":moving", "", false},
+		"another repository": {"reg:5000/patched/docker.io/library/nginx@" + candidateDigest, "", false},
+		"another host":       {"169.254.169.254/staging/docker.io/library/nginx@" + candidateDigest, "", false},
+		"longer name":        {staging + "-evil@" + candidateDigest, "", false},
+		"VEX by tag":         {pinned, staging + ":moving", false},
+		"VEX elsewhere":      {pinned, "evil:5000/x@" + otherDigest, false},
+		"nothing":            {"", "", false},
+	} {
+		pb := &v1alpha1.PatchBuild{Name: "b", Namespace: "copa-builder"}
+		pb.Spec.Repository = repo
+		pb.Status.Phase, pb.Status.Platforms = v1alpha1.BuildBuilding, []v1alpha1.PlatformBuild{{Platform: "linux/amd64"}}
+		p := newPass(c)
+		result, err := json.Marshal(worker.BuildResult{StagedRef: tc.staged, VEXRef: tc.vex})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.tasks(pb)[0].save(string(result)); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

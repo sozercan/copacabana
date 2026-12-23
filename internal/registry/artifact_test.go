@@ -28,4 +28,8 @@ func TestFetchArtifactLimit(t *testing.T) {
 	if _, err := c.FetchArtifact(ctx, ref, Kind{limit: 9}); err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Errorf("over the limit: %v", err)
 	}
+	repo, _, _ := strings.Cut(ref, "@")
+	if _, err := c.FetchArtifact(ctx, repo+":latest", Kind{limit: 10}); err == nil {
+		t.Error("fetched an artifact that isn't pinned")
+	}
 }
