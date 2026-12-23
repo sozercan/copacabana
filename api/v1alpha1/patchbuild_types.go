@@ -113,7 +113,3 @@ type PatchBuildList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []PatchBuild `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&PatchBuild{}, &PatchBuildList{})
-}

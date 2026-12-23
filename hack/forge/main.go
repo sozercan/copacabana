@@ -8,7 +8,8 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -28,51 +29,51 @@ func main() {
 	base := flag.String("base", "1.25.3-alpine", "tag base for the forged revisions")
 	flag.Parse()
 	ctx := context.Background()
-	host := strings.SplitN(*repo, "/", 2)[0]
-	reg := registry.New([]string{host})
+	host, _, _ := strings.Cut(*repo, "/")
+	reg := registry.New(host)
 
 	desc, err := reg.Get(ctx, *repo+":"+*trusted)
 	must(err)
 	idx, err := desc.ImageIndex()
 	must(err)
 	pinned := *repo + "@" + desc.Digest.String()
-	refs, err := reg.Referrers(ctx, pinned, registry.ArtifactTypeAttestation)
+	refs, err := reg.Referrers(ctx, pinned, registry.Attestation)
 	must(err)
 	if len(refs) == 0 {
 		log.Fatalf("%s has no attestation", pinned)
 	}
-	env, err := reg.FetchArtifact(ctx, *repo+"@"+refs[0].Digest.String(), registry.MaxAttestation)
+	env, err := reg.FetchArtifact(ctx, refs[0], registry.Attestation)
 	must(err)
 
 	// -3: replay the genuine envelope onto a different index.
 	forged := forge(ctx, reg, idx, *repo+":"+*base+"-3", "replay")
-	_, err = reg.PushArtifact(ctx, *repo, registry.ArtifactTypeAttestation, registry.MediaTypeDSSE, env, forged, nil, "")
+	_, err = reg.PushArtifact(ctx, *repo, registry.Attestation, env, forged, nil)
 	must(err)
 	fmt.Println("-3 forged index", forged.Digest, "with replayed genuine attestation")
 
 	// -4: sign a correct-looking statement with an attacker key.
 	forged = forge(ctx, reg, idx, *repo+":"+*base+"-4", "attacker-key")
-	privPEM, _, err := attest.GenerateKey()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	must(err)
-	priv, err := attest.ParsePrivateKey(privPEM)
+	claim := decodeUnverified(env)
+	claim.Revision, claim.Tag = 4, *base+"-4"
+	signed, err := attest.Sign(*repo, forged.Digest.Hex, claim, priv)
 	must(err)
-	st := decodeUnverified(env)
-	st.Subject[0].Digest = map[string]string{"sha256": forged.Digest.Hex}
-	st.Predicate.Revision, st.Predicate.Tag = 4, *base+"-4"
-	signed, err := attest.Sign(st, priv)
-	must(err)
-	_, err = reg.PushArtifact(ctx, *repo, registry.ArtifactTypeAttestation, registry.MediaTypeDSSE, signed, forged, nil, "")
+	_, err = reg.PushArtifact(ctx, *repo, registry.Attestation, signed, forged, nil)
 	must(err)
 	fmt.Println("-4 forged index", forged.Digest, "signed by an untrusted key")
 
 	// -5: same content as the trusted revision under a newer tag.
-	must(reg.WriteIndex(ctx, *repo+":"+*base+"-5", idx))
+	must(reg.Push(ctx, *repo+":"+*base+"-5", idx))
 	fmt.Println("-5 re-tagged", desc.Digest)
 }
 
 func forge(ctx context.Context, reg *registry.Client, idx v1.ImageIndex, ref, why string) *v1.Descriptor {
-	f := mutate.Annotations(idx, map[string]string{"forged": why}).(v1.ImageIndex)
-	must(reg.WriteIndex(ctx, ref, f))
+	f, ok := mutate.Annotations(idx, map[string]string{"forged": why}).(v1.ImageIndex)
+	if !ok {
+		log.Fatal("annotating the index didn't return an index")
+	}
+	must(reg.Push(ctx, ref, f))
 	d, err := f.Digest()
 	must(err)
 	mt, err := f.MediaType()
@@ -82,15 +83,13 @@ func forge(ctx context.Context, reg *registry.Client, idx v1.ImageIndex, ref, wh
 	return &v1.Descriptor{MediaType: mt, Digest: d, Size: int64(len(raw))}
 }
 
-// decodeUnverified reads the statement out of an envelope without checking its signature.
-func decodeUnverified(env []byte) *attest.Statement {
+// decodeUnverified reads the predicate out of an envelope without checking its signature.
+func decodeUnverified(env []byte) attest.Predicate {
 	var e attest.Envelope
 	must(json.Unmarshal(env, &e))
-	payload, err := base64.StdEncoding.DecodeString(e.Payload)
-	must(err)
 	var st attest.Statement
-	must(json.Unmarshal(payload, &st))
-	return &st
+	must(json.Unmarshal(e.Payload, &st))
+	return st.Predicate
 }
 
 func must(err error) {

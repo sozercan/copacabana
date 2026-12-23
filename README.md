@@ -102,8 +102,9 @@ These have gaps, such as [what a signature doesn't prove](docs/limits.md).
 api/v1alpha1/          CRD types
 cmd/controller/        copa-rollout-controller
 cmd/worker/            copa-worker: scan | build | verify | keygen
-internal/controller/   inventory, sourceimage, patchbuild (+ jobs), rollout, missedswap, catalog, metrics
-internal/worker/       scan, build and verify steps
+internal/controller/   one Controller: inventory, sourceimage + catalog, patchbuild + jobs, rollout + swaps + workloads,
+                       missedswap. pass.go is what they share: read, decide, write, and stop at the first error
+internal/worker/       scan, build and verify steps; each takes a typed JSON task
 internal/attest/       in-toto statement, DSSE ed25519 sign/verify
 internal/registry/     go-containerregistry helpers: resolve, tags, artifacts with subjects, referrers
 internal/imageref/     normalization, aliases, floating-tag detection

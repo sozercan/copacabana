@@ -17,15 +17,15 @@ func TestFetchArtifactLimit(t *testing.T) {
 	srv := httptest.NewServer(ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0))))
 	defer srv.Close()
 	host := strings.TrimPrefix(srv.URL, "http://")
-	c := New([]string{host})
-	ref, err := c.PushArtifact(ctx, host+"/a", ArtifactTypeVEX, MediaTypeVEX, []byte("0123456789"), nil, nil, "")
+	c := New(host)
+	ref, err := c.PushArtifact(ctx, host+"/a", VEX, []byte("0123456789"), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if data, err := c.FetchArtifact(ctx, ref, 10); err != nil || string(data) != "0123456789" {
+	if data, err := c.FetchArtifact(ctx, ref, Kind{limit: 10}); err != nil || string(data) != "0123456789" {
 		t.Errorf("at the limit: %q, %v", data, err)
 	}
-	if _, err := c.FetchArtifact(ctx, ref, 9); err == nil || !strings.Contains(err.Error(), "larger than") {
+	if _, err := c.FetchArtifact(ctx, ref, Kind{limit: 9}); err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Errorf("over the limit: %v", err)
 	}
 }

@@ -23,11 +23,7 @@ const (
 
 // Terminal reports whether the phase is final. Succeeded is final but can still be failed by a team.
 func (p RolloutPhase) Terminal() bool {
-	switch p {
-	case RolloutSucceeded, RolloutRolledBack, RolloutRecoveryFailed, RolloutSuperseded:
-		return true
-	}
-	return false
+	return p == RolloutSucceeded || p == RolloutRolledBack || p == RolloutRecoveryFailed || p == RolloutSuperseded
 }
 
 // WorkloadPhase is the phase of one workload inside a rollout.
@@ -166,8 +162,4 @@ type PatchApprovalList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []PatchApproval `json:"items"`
-}
-
-func init() {
-	SchemeBuilder.Register(&PatchRollout{}, &PatchRolloutList{}, &PatchApproval{}, &PatchApprovalList{})
 }

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
@@ -27,17 +26,17 @@ func TestEnsureRolloutsWhenTagReturns(t *testing.T) {
 		"newer patch of the source": {v1alpha1.RolloutSucceeded, catalogSourceDigest, 1},
 	} {
 		old := rollout()
-		old.Labels = map[string]string{LabelSource: imageref.ObjectName(src)}
+		old.Labels = map[string]string{labelSource: imageref.ObjectName(src)}
 		old.Status.Phase = tc.phase
-		rr := newRolloutReconciler(t, old, swapList(v1alpha1.SwapEntry{Source: src, SourceDigest: tc.sourceDigest, Selected: &v1alpha1.PatchRef{Digest: otherDigest}}))
-		r := &SourceImageReconciler{Client: rr.Client, Config: &Config{}, Recorder: events.NewFakeRecorder(10)}
+		r := newController(t, old, swapList(v1alpha1.SwapEntry{Source: src, SourceDigest: tc.sourceDigest, Selected: &v1alpha1.PatchRef{Digest: otherDigest}}))
 		si := &v1alpha1.SourceImage{Spec: v1alpha1.SourceImageSpec{Repository: "index.docker.io/library/nginx", Digest: catalogSourceDigest}}
 		si.Status.References = []string{src}
 		si.Status.UsedBy = []v1alpha1.WorkloadRef{{Namespace: "team", Name: "web", Reference: "nginx:1.25.3"}}
 		si.Status.Current = &v1alpha1.PatchRef{Digest: candidateDigest}
 		for range 2 { // the second pass must not add another
-			if err := r.ensureRollouts(ctx, si); err != nil {
-				t.Fatal(err)
+			p := newPass(r)
+			if p.offer(si, si.Status.Current); p.err != nil {
+				t.Fatal(p.err)
 			}
 		}
 		var ros v1alpha1.PatchRolloutList
@@ -57,32 +56,34 @@ func TestOlderThan(t *testing.T) {
 		cur  v1alpha1.PatchRef
 		want bool
 	}{{ref("1.25.3-alpine-1", 1), true}, {ref("1.25.3-alpine-3", 3), false}, {ref("sha256-abc-1", 1), false}} {
-		if got := olderThan(tc.cur, &selected); got != tc.want {
+		if got := olderThan(&tc.cur, &selected); got != tc.want {
 			t.Errorf("%s vs %s: %v", tc.cur.Tag, selected.Tag, got)
 		}
 	}
-	if olderThan(selected, nil) {
+	if olderThan(&selected, nil) {
 		t.Error("nothing selected")
 	}
 }
 
 // Clearing the rebuild annotation must not undo status changes that aren't saved yet.
 func TestRebuildKeepsUnsavedStatus(t *testing.T) {
-	si := &v1alpha1.SourceImage{ObjectMeta: metav1.ObjectMeta{Name: "nginx", Annotations: map[string]string{AnnotationRebuild: "force"}}}
-	r := &SourceImageReconciler{Client: newRolloutReconciler(t, si.DeepCopy()).Client, Config: &Config{MaxConcurrentBuilds: 1}, Recorder: events.NewFakeRecorder(10)}
+	si := &v1alpha1.SourceImage{Name: "nginx", Annotations: map[string]string{annotationRebuild: "force"}}
+	r := newController(t, si.DeepCopy())
+	r.config.MaxConcurrentBuilds = 1
 	if err := r.Get(context.Background(), client.ObjectKeyFromObject(si), si); err != nil {
 		t.Fatal(err)
 	}
 	si.Status.References = []string{src}
 	si.Status.Current = &v1alpha1.PatchRef{Digest: candidateDigest}
-	if _, err := r.schedule(context.Background(), si, si.Status.Current); err != nil {
-		t.Fatal(err)
+	p := newPass(r)
+	if p.schedule(si, si.Status.Current); p.err != nil {
+		t.Fatal(p.err)
 	}
-	if si.Status.Current == nil || si.Annotations[AnnotationRebuild] != "" {
+	if si.Status.Current == nil || si.Annotations[annotationRebuild] != "" {
 		t.Fatalf("current %v, annotations %v", si.Status.Current, si.Annotations)
 	}
 	var saved v1alpha1.SourceImage
-	if err := r.Get(context.Background(), client.ObjectKeyFromObject(si), &saved); err != nil || saved.Annotations[AnnotationRebuild] != "" {
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(si), &saved); err != nil || saved.Annotations[annotationRebuild] != "" {
 		t.Fatalf("saved annotations %v, %v", saved.Annotations, err)
 	}
 }
@@ -99,12 +100,13 @@ func TestReleaseMoved(t *testing.T) {
 			v1alpha1.SwapEntry{Source: src, Aliases: []string{"nginx:1.25.3"}, SourceDigest: tc.digest, Rollout: tc.rollout, Selected: &v1alpha1.PatchRef{Ref: wantRef}},
 			v1alpha1.SwapEntry{Source: other, Aliases: []string{"redis:7.2.3"}, SourceDigest: otherDigest, Selected: &v1alpha1.PatchRef{Ref: otherRef}})
 		sw.RebuildImages()
-		r := &SourceImageReconciler{Client: newRolloutReconciler(t, sw).Client, Config: &Config{}, Recorder: events.NewFakeRecorder(10)}
+		r := newController(t, sw)
 		si := &v1alpha1.SourceImage{Spec: v1alpha1.SourceImageSpec{Digest: catalogSourceDigest}}
 		si.Status.References = []string{src}
 		si.Status.UsedBy = []v1alpha1.WorkloadRef{{Namespace: "team"}, {Namespace: "team"}, {Namespace: "no-swaplist"}}
-		if err := r.releaseMoved(ctx, si); err != nil {
-			t.Fatal(err)
+		p := newPass(r)
+		if p.offer(si, nil); p.err != nil {
+			t.Fatal(p.err)
 		}
 		var got v1alpha1.SwapList
 		if err := r.Get(ctx, client.ObjectKeyFromObject(sw), &got); err != nil {
@@ -121,9 +123,9 @@ func TestSourceIsClean(t *testing.T) {
 	zero, some := 0, 3
 	build := func(name string, minute int, phase v1alpha1.BuildPhase, p v1alpha1.PlatformBuild) *v1alpha1.PatchBuild {
 		return &v1alpha1.PatchBuild{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "copa-builder", Labels: map[string]string{v1alpha1.LabelSourceImage: "nginx"},
-				CreationTimestamp: metav1.Date(2026, 1, 1, 0, minute, 0, 0, time.UTC)},
-			Status: v1alpha1.PatchBuildStatus{Phase: phase, Platforms: []v1alpha1.PlatformBuild{p}},
+			Name: name, Namespace: "copa-builder", Labels: map[string]string{v1alpha1.LabelSourceImage: "nginx"},
+			CreationTimestamp: metav1.Date(2026, 1, 1, 0, minute, 0, 0, time.UTC),
+			Status:            v1alpha1.PatchBuildStatus{Phase: phase, Platforms: []v1alpha1.PlatformBuild{p}},
 		}
 	}
 	clean := build("a", 1, v1alpha1.BuildNothingToFix, v1alpha1.PlatformBuild{Fixable: &zero})
@@ -137,10 +139,26 @@ func TestSourceIsClean(t *testing.T) {
 		"newer has fixes":   {[]client.Object{clean, build("b", 2, v1alpha1.BuildFailed, v1alpha1.PlatformBuild{Fixable: &some})}, false},
 		"clean one is last": {[]client.Object{clean, build("b", 0, v1alpha1.BuildFailed, v1alpha1.PlatformBuild{Fixable: &some})}, true},
 	} {
-		r := &SourceImageReconciler{Client: newRolloutReconciler(t, tc.builds...).Client, Config: &Config{BuilderNamespace: "copa-builder"}}
-		si := &v1alpha1.SourceImage{ObjectMeta: metav1.ObjectMeta{Name: "nginx"}}
-		if got, err := r.sourceIsClean(context.Background(), si); err != nil || got != tc.want {
-			t.Errorf("%s: %v, %v; want %v", name, got, err, tc.want)
+		p := newPass(newController(t, tc.builds...))
+		if got := isClean(p.buildsOf(p.Client, "nginx")); p.err != nil || got != tc.want {
+			t.Errorf("%s: %v, %v; want %v", name, got, p.err, tc.want)
+		}
+	}
+}
+
+// A patch without an image for a platform the cluster now needs isn't offered anymore, with or without a trusted key.
+func TestIncompletePatchIsDropped(t *testing.T) {
+	c := newController(t)
+	c.config.PublicKey = nil
+	si := &v1alpha1.SourceImage{Spec: v1alpha1.SourceImageSpec{Platforms: []v1alpha1.PlatformDigest{{Platform: "linux/amd64"}, {Platform: "linux/arm64"}}}}
+	si.Status.References = []string{src}
+	for _, tc := range []struct {
+		covers []v1alpha1.PlatformPatch
+		kept   bool
+	}{{[]v1alpha1.PlatformPatch{{Platform: "linux/amd64"}, {Platform: "linux/arm64"}}, true}, {[]v1alpha1.PlatformPatch{{Platform: "linux/amd64"}}, false}} {
+		si.Status.Current = &v1alpha1.PatchRef{Digest: candidateDigest, Platforms: tc.covers}
+		if patch, err := newPass(c).currentPatch(si); patch != nil || err != nil || (si.Status.Current != nil) != tc.kept {
+			t.Errorf("covers %v: current %v, %v", tc.covers, si.Status.Current, err)
 		}
 	}
 }

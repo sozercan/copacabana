@@ -1,211 +1,157 @@
 package controller
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
-	"sort"
-	"strconv"
+	"strings"
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
 	"github.com/sozercan/copacabana/internal/attest"
+	"github.com/sozercan/copacabana/internal/imageref"
 	"github.com/sozercan/copacabana/internal/registry"
 )
 
 // registryTimeout limits one lookup, so that a registry that stops answering doesn't hold up every other image.
 const registryTimeout = time.Minute
 
-// Catalog finds verified patches in the patched repository.
-type Catalog struct {
-	Registry *registry.Client
-	Config   *Config
-}
+// errRejected means a patch was read and can't be used: it isn't signed with the key trusted now, its attestation
+// doesn't match it, or it doesn't cover a platform that's required now. Reading it again won't change that.
+var errRejected = errors.New("patch rejected")
 
-// patchTag splits a patched tag into the source's name and the revision.
-var patchTag = regexp.MustCompile(`^(.+)-(\d+)$`)
+// errOtherSource means a patch was built from another source digest.
+var errOtherSource = errors.New("built from another source")
 
-// Latest returns the highest-revision patch built from sourceDigest whose attestation verifies
-// and covers every required platform. It returns nil when there is none. A non-nil error with a non-nil
-// patch means newer revisions failed verification.
-func (c *Catalog) Latest(ctx context.Context, sourceRepo, sourceDigest, reference string, sourcePlatforms []v1alpha1.PlatformDigest) (*v1alpha1.PatchRef, error) {
+// latestPatch returns the highest-revision patch of a source whose attestation verifies and covers every required
+// platform. It returns nil when there is none. A non-nil error with a non-nil patch means newer revisions failed
+// verification: something pushed unverifiable content to the patched repository, which is worth an alert.
+func (c *Controller) latestPatch(ctx context.Context, src v1alpha1.SourceImageSpec, reference string) (*v1alpha1.PatchRef, error) {
 	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
 	defer cancel()
-	repo := c.Config.PatchedRepository(sourceRepo)
-	tags, err := c.Registry.ListTags(ctx, repo)
+	repo := c.config.patchedRepository(src.Repository)
+	tags, err := c.registry.ListTags(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
 	// Tags are named after the reference the patch was built for. The same source can be named another way here, by
 	// digest instead of tag, so patches under other names count too, but only when there's none under this one:
 	// revision numbers of different names can't be compared.
-	own := TagBase(reference)
-	type cand struct {
-		tag string
-		own bool
-		rev int
+	own := tagBase(reference)
+	type revision struct {
+		tag    string
+		name   int // 0 for this name, 1 for another one
+		number int
 	}
-	var cands []cand
-	for _, t := range tags {
-		if m := patchTag.FindStringSubmatch(t); m != nil {
-			n, _ := strconv.Atoi(m[2])
-			cands = append(cands, cand{t, m[1] == own, n})
+	var revisions []revision
+	for _, tag := range tags {
+		base, number, ok := imageref.SplitRevision(tag)
+		switch {
+		case ok && base == own:
+			revisions = append(revisions, revision{tag, 0, number})
+		case ok:
+			revisions = append(revisions, revision{tag, 1, number})
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		a, b := cands[i], cands[j]
-		if a.own != b.own {
-			return a.own
-		}
-		if a.rev != b.rev {
-			return a.rev > b.rev
-		}
-		return a.tag < b.tag
+	slices.SortFunc(revisions, func(a, b revision) int {
+		return cmp.Or(a.name-b.name, cmp.Compare(b.number, a.number), strings.Compare(a.tag, b.tag))
 	})
-
-	// A bad revision mustn't hide an older good one, so verification continues past failures. When an older
-	// revision verifies, it's returned along with an error naming the newer revisions that didn't: something
-	// pushed unverifiable content to the patched repository, which is worth an alert.
+	// A bad revision mustn't hide an older good one, so verification continues past failures.
 	var rejected []error
-	for _, cd := range cands {
-		ref, err := c.verify(ctx, repo, cd.tag, sourceDigest, sourcePlatforms)
-		if err != nil {
+	for _, r := range revisions {
+		patch, err := c.verifyPatch(ctx, repo+":"+r.tag, r.tag, src.Digest, src.Platforms)
+		switch {
+		case err == nil && rejected != nil:
+			return patch, fmt.Errorf("using %s; ignored newer revisions: %w", r.tag, errors.Join(rejected...))
+		case err == nil:
+			return patch, nil
+		case !errors.Is(err, errOtherSource):
 			rejected = append(rejected, err)
-			continue
-		}
-		if ref != nil {
-			if len(rejected) > 0 {
-				return ref, fmt.Errorf("using %s; ignored newer revisions: %w", cd.tag, errors.Join(rejected...))
-			}
-			return ref, nil
 		}
 	}
 	return nil, errors.Join(rejected...)
 }
 
-// errRejected means a patch was read and can't be used: it isn't signed with the key trusted now, its attestation
-// doesn't match it, or it doesn't cover a platform that's required now. Reading it again won't change that.
-var errRejected = errors.New("patch rejected")
-
-// Recheck verifies a patch that was found earlier. The trusted key can have changed since. The error is errRejected
+// recheckPatch verifies a patch that was found earlier. The trusted key can have changed since. The error is errRejected
 // if it definitely can't be used, and something else if that couldn't be determined.
-func (c *Catalog) Recheck(ctx context.Context, patch v1alpha1.PatchRef, sourceDigest string, sourcePlatforms []v1alpha1.PlatformDigest) error {
+func (c *Controller) recheckPatch(ctx context.Context, patch v1alpha1.PatchRef, sourceDigest string, platforms []v1alpha1.PlatformDigest) error {
 	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
 	defer cancel()
-	repo := attest.SubjectName(patch.Ref)
-	ref, err := c.verifyAt(ctx, repo, repo+"@"+patch.Digest, patch.Tag, sourceDigest, sourcePlatforms)
-	if registry.IsNotFound(err) || err == nil && ref == nil {
+	_, err := c.verifyPatch(ctx, patch.Ref, patch.Tag, sourceDigest, platforms)
+	if registry.IsNotFound(err) || errors.Is(err, errOtherSource) {
 		return fmt.Errorf("%w: %s is gone or was built from another source", errRejected, patch.Ref)
 	}
 	return err
 }
 
-// verify checks one patched tag. It returns nil, nil if the tag was built from a different source digest.
-func (c *Catalog) verify(ctx context.Context, repo, tag, sourceDigest string, sourcePlatforms []v1alpha1.PlatformDigest) (*v1alpha1.PatchRef, error) {
-	return c.verifyAt(ctx, repo, repo+":"+tag, tag, sourceDigest, sourcePlatforms)
-}
-
-// verifyAt checks the patch at a reference, which must have been signed as tag.
-func (c *Catalog) verifyAt(ctx context.Context, repo, at, tag, sourceDigest string, sourcePlatforms []v1alpha1.PlatformDigest) (*v1alpha1.PatchRef, error) {
-	desc, err := c.Registry.Get(ctx, at)
+// verifyPatch checks the patch at ref, which must have been signed as tag.
+func (c *Controller) verifyPatch(ctx context.Context, ref, tag, sourceDigest string, platforms []v1alpha1.PlatformDigest) (*v1alpha1.PatchRef, error) {
+	desc, err := c.registry.Get(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
 	if !desc.MediaType.IsIndex() {
-		return nil, fmt.Errorf("%w: %s:%s is not an index", errRejected, repo, tag)
+		return nil, fmt.Errorf("%w: %s is not an index", errRejected, ref)
 	}
-	idx, err := desc.ImageIndex()
+	index, err := v1.ParseIndexManifest(bytes.NewReader(desc.Manifest))
 	if err != nil {
 		return nil, err
 	}
-	im, err := idx.IndexManifest()
-	if err != nil {
-		return nil, err
+	if index.Annotations[v1alpha1.IndexAnnotationSourceDigest] != sourceDigest {
+		return nil, errOtherSource
 	}
-	if im.Annotations[v1alpha1.IndexAnnotationSourceDigest] != sourceDigest {
-		return nil, nil
-	}
-	pinned := repo + "@" + desc.Digest.String()
-
-	refs, err := c.Registry.Referrers(ctx, pinned, registry.ArtifactTypeAttestation)
+	repo, _, _ := strings.Cut(strings.TrimSuffix(ref, ":"+tag), "@")
+	digest := desc.Digest.String()
+	referrers, err := c.registry.Referrers(ctx, repo+"@"+digest, registry.Attestation)
 	if err != nil {
 		return nil, err
 	}
 	var unread error
-	for _, r := range refs {
-		env, err := c.Registry.FetchArtifact(ctx, repo+"@"+r.Digest.String(), registry.MaxAttestation)
+	for _, r := range referrers {
+		envelope, err := c.registry.FetchArtifact(ctx, r, registry.Attestation)
 		if err != nil {
-			unread = err
-			continue
-		}
-		st, err := attest.Verify(env, c.Config.PublicKey)
-		if err != nil {
-			continue
-		}
-		if d, err := st.SubjectDigest(); err != nil || d != desc.Digest.String() {
-			continue
-		}
-		if st.Predicate.Source.Digest != sourceDigest {
+			unread = fmt.Errorf("%s: reading an attestation: %w", ref, err)
 			continue
 		}
 		// Candidates are ordered by tag, which anyone with push access can move. The signed tag must be this
 		// one, or an older signed index re-tagged with a higher revision would be taken as the newest patch.
-		if st.Predicate.Tag != tag {
+		claim, err := attest.Verify(envelope, c.config.PublicKey, digest)
+		if err != nil || claim.Source.Digest != sourceDigest || claim.Tag != tag {
 			continue
 		}
-		ref, err := patchRefFromStatement(st, pinned, desc.Digest.String(), im.Manifests, sourcePlatforms, c.Config.Platforms)
-		if err != nil {
-			return nil, err
+		patch := &v1alpha1.PatchRef{Ref: repo + "@" + digest, Tag: tag, Digest: digest, Revision: claim.Revision}
+		for _, p := range claim.Platforms {
+			patch.Platforms = append(patch.Platforms, p.PlatformPatch)
 		}
-		return ref, nil
+		slices.SortFunc(patch.Platforms, func(a, b v1alpha1.PlatformPatch) int { return strings.Compare(a.Platform, b.Platform) })
+		return patch, c.checkContents(patch, index, platforms)
 	}
-	if unread != nil {
-		return nil, fmt.Errorf("%s:%s: reading an attestation: %w", repo, tag, unread)
-	}
-	return nil, fmt.Errorf("%w: %s:%s has no valid attestation from the trusted key", errRejected, repo, tag)
+	return nil, cmp.Or(unread, fmt.Errorf("%w: %s has no valid attestation from the trusted key", errRejected, ref))
 }
 
-func patchRefFromStatement(st *attest.Statement, pinned, digest string, manifests []v1.Descriptor, sourcePlatforms []v1alpha1.PlatformDigest, required []string) (*v1alpha1.PatchRef, error) {
-	inIndex := map[string]bool{}
-	for _, m := range manifests {
-		inIndex[m.Digest.String()] = true
-	}
-	srcByPlatform := map[string]string{}
-	for _, p := range sourcePlatforms {
-		srcByPlatform[p.Platform] = p.Digest
-	}
-	ref := &v1alpha1.PatchRef{Ref: pinned, Tag: st.Predicate.Tag, Digest: digest, Revision: st.Predicate.Revision}
-	covered := map[string]bool{}
-	for _, p := range st.Predicate.Platforms {
-		if !inIndex[p.PatchedDigest] {
-			return nil, fmt.Errorf("%w: attestation names %s, which isn't in the index", errRejected, p.PatchedDigest)
-		}
-		if want, ok := srcByPlatform[p.Platform]; ok && want != p.SourceDigest {
-			return nil, fmt.Errorf("%w: attestation says %s was built from %s, source has %s", errRejected, p.Platform, p.SourceDigest, want)
-		}
-		covered[p.Platform] = true
-		ref.Platforms = append(ref.Platforms, v1alpha1.PlatformPatch{
-			Platform: p.Platform, SourceDigest: p.SourceDigest, PatchedDigest: p.PatchedDigest,
-			RemainingFixable: p.RemainingFixable,
-		})
-	}
-	if len(inIndex) != len(st.Predicate.Platforms) {
-		return nil, fmt.Errorf("%w: index has %d manifests but the attestation covers %d", errRejected, len(inIndex), len(st.Predicate.Platforms))
-	}
-	for _, p := range required {
-		if _, inSource := srcByPlatform[p]; inSource && !covered[p] {
-			return nil, fmt.Errorf("%w: patch doesn't cover required platform %s", errRejected, p)
+// checkContents compares what a patch's attestation says with the index it's about and with the source's platforms.
+func (c *Controller) checkContents(patch *v1alpha1.PatchRef, index *v1.IndexManifest, platforms []v1alpha1.PlatformDigest) error {
+	for _, p := range patch.Platforms {
+		if !slices.ContainsFunc(index.Manifests, func(m v1.Descriptor) bool { return m.Digest.String() == p.PatchedDigest }) {
+			return fmt.Errorf("%w: attestation names %s, which isn't in the index", errRejected, p.PatchedDigest)
 		}
 	}
-	slices.SortFunc(ref.Platforms, func(a, b v1alpha1.PlatformPatch) int {
-		if a.Platform < b.Platform {
-			return -1
+	if len(index.Manifests) != len(patch.Platforms) {
+		return fmt.Errorf("%w: index has %d manifests but the attestation covers %d", errRejected, len(index.Manifests), len(patch.Platforms))
+	}
+	for _, want := range platforms {
+		p := patch.Platform(want.Platform)
+		if p == nil && slices.Contains(c.config.Platforms, want.Platform) {
+			return fmt.Errorf("%w: patch doesn't cover required platform %s", errRejected, want.Platform)
 		}
-		return 1
-	})
-	return ref, nil
+		if p != nil && p.SourceDigest != want.Digest {
+			return fmt.Errorf("%w: attestation says %s was built from %s, source has %s", errRejected, p.Platform, p.SourceDigest, want.Digest)
+		}
+	}
+	return nil
 }

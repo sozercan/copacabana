@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -16,8 +18,6 @@ const dockerHubRegistry = "index.docker.io"
 
 // Parsed is a normalized image reference.
 type Parsed struct {
-	// Original is the string exactly as written.
-	Original string
 	// Repository is the canonical repository, such as index.docker.io/library/nginx.
 	Repository string
 	// Tag, if the reference has one.
@@ -28,74 +28,55 @@ type Parsed struct {
 
 // Canonical returns the canonical form: repo:tag, or repo@digest when there's no tag.
 // A reference with both tag and digest is canonicalized to repo@digest, since the digest is what runs.
-func (p Parsed) Canonical() string {
+func (p Parsed) Canonical() string { return p.Repository + p.suffix() }
+
+func (p Parsed) suffix() string {
 	if p.Digest != "" {
-		return p.Repository + "@" + p.Digest
+		return "@" + p.Digest
 	}
-	return p.Repository + ":" + p.Tag
+	return ":" + p.Tag
 }
 
-// Parse normalizes an image string. Insecure registries must be listed so that
-// go-containerregistry doesn't reject plain-HTTP hosts later, but parsing itself is the same.
+// Parse normalizes an image string.
 func Parse(s string) (Parsed, error) {
 	ref, err := name.ParseReference(s, name.WithDefaultRegistry(dockerHubRegistry))
 	if err != nil {
 		return Parsed{}, fmt.Errorf("parsing image reference %q: %w", s, err)
 	}
-	p := Parsed{Original: s, Repository: ref.Context().Name()}
-	switch r := ref.(type) {
-	case name.Tag:
-		p.Tag = r.TagStr()
-	case name.Digest:
-		p.Digest = r.DigestStr()
+	p := Parsed{Repository: ref.Context().Name(), Tag: ref.Identifier()}
+	if before, digest, pinned := strings.Cut(s, "@"); pinned {
 		// name.Digest drops the tag; recover it for naming patched images.
-		if before, _, ok := strings.Cut(s, "@"); ok {
-			if t, err := name.NewTag(before, name.WithDefaultRegistry(dockerHubRegistry)); err == nil && strings.Contains(lastSegment(before), ":") {
-				p.Tag = t.TagStr()
-			}
+		p.Digest, p.Tag = digest, ""
+		if i := strings.LastIndex(before, ":"); i > strings.LastIndex(before, "/") {
+			p.Tag = before[i+1:]
 		}
 	}
 	return p, nil
 }
 
-func lastSegment(s string) string {
-	if i := strings.LastIndex(s, "/"); i >= 0 {
-		return s[i+1:]
+// Canonical returns the canonical form of an image string, or the string itself if it isn't a valid reference.
+// Two strings mean the same image if their canonical forms are equal.
+func Canonical(image string) string {
+	p, err := Parse(image)
+	if err != nil {
+		return image
 	}
-	return s
+	return p.Canonical()
 }
 
-// Aliases returns every image string a pod spec might use to mean the same reference.
+// Aliases returns every image string a pod spec might use to mean the same reference, the canonical one first.
 // For Docker Hub that covers the short forms; other registries only have one spelling.
 func Aliases(p Parsed) []string {
-	suffix := ":" + p.Tag
-	if p.Digest != "" {
-		suffix = "@" + p.Digest
+	out := []string{p.Canonical()}
+	path, onDockerHub := strings.CutPrefix(p.Canonical(), dockerHubRegistry+"/")
+	if !onDockerHub {
+		return out
 	}
-	seen := map[string]bool{}
-	var out []string
-	add := func(s string) {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
+	out = append(out, "docker.io/"+path)
+	if short, official := strings.CutPrefix(path, "library/"); official {
+		return append(out, short, "docker.io/"+short, dockerHubRegistry+"/"+short)
 	}
-	add(p.Repository + suffix)
-	if strings.HasPrefix(p.Repository, dockerHubRegistry+"/") {
-		path := strings.TrimPrefix(p.Repository, dockerHubRegistry+"/")
-		add("docker.io/" + path + suffix)
-		if short, ok := strings.CutPrefix(path, "library/"); ok {
-			add(short + suffix)
-			add("docker.io/" + short + suffix)
-			add(dockerHubRegistry + "/" + short + suffix)
-		} else {
-			add(path + suffix)
-		}
-	}
-	if p.Original != "" {
-		add(p.Original)
-	}
-	return out
+	return append(out, path)
 }
 
 var (
@@ -117,10 +98,8 @@ func FloatingTag(p Parsed) bool {
 	return floatingName[p.Tag] || shortVersion.MatchString(p.Tag)
 }
 
-var (
-	// A tag with a parent version: 16.1, v2.4-alpine, or a release number after a dash, 1-45.
-	twoPartVersion = regexp.MustCompile(`^(v?\d+)([.-]\d+)(-[A-Za-z][A-Za-z0-9._-]*)?$`)
-)
+// A tag with a parent version: 16.1, v2.4-alpine, or a release number after a dash, 1-45.
+var twoPartVersion = regexp.MustCompile(`^(v?\d+)([.-]\d+)(-[A-Za-z][A-Za-z0-9._-]*)?$`)
 
 // ExactTag reports whether tag names one release, judging by the repository's other tags. Not every project uses
 // three numbers: postgres:16.1 is a release, while nginx:1.25 moves to each new 1.25.x. A two-part version is exact
@@ -132,24 +111,11 @@ func ExactTag(tag string, tags []string) bool {
 		return false
 	}
 	parent, version, variant := m[1], m[1]+m[2], m[3]
-	hasParent := false
-	for _, t := range tags {
-		if t == parent || t == parent+variant {
-			hasParent = true
-		}
-		if rest, ok := strings.CutPrefix(t, version+"."); ok && rest != "" && rest[0] >= '0' && rest[0] <= '9' {
-			return false
-		}
+	moreSpecific := func(t string) bool {
+		rest, ok := strings.CutPrefix(t, version+".")
+		return ok && rest != "" && rest[0] >= '0' && rest[0] <= '9'
 	}
-	return hasParent
-}
-
-// RepoPath returns the repository path without its registry, such as library/nginx.
-func RepoPath(repository string) string {
-	if i := strings.Index(repository, "/"); i >= 0 {
-		return repository[i+1:]
-	}
-	return repository
+	return (slices.Contains(tags, parent) || slices.Contains(tags, parent+variant)) && !slices.ContainsFunc(tags, moreSpecific)
 }
 
 // maxTagBase leaves room for a revision suffix in a tag, which can have 128 characters.
@@ -169,6 +135,22 @@ func TagBase(p Parsed) string {
 	return "sha256-" + strings.TrimPrefix(p.Digest, "sha256:")[:12]
 }
 
+var revisionTag = regexp.MustCompile(`^(.+)-(\d+)$`)
+
+// RevisionTag names a revision of a patch: the tag base, a dash and the revision number.
+func RevisionTag(base string, revision int) string { return base + "-" + strconv.Itoa(revision) }
+
+// SplitRevision undoes RevisionTag. ok is false for a tag that doesn't name a revision. One that's too large is
+// math.MaxInt.
+func SplitRevision(tag string) (base string, revision int, ok bool) {
+	m := revisionTag.FindStringSubmatch(tag)
+	if m == nil {
+		return "", 0, false
+	}
+	revision, _ = strconv.Atoi(m[2])
+	return m[1], revision, true
+}
+
 var dnsUnsafe = regexp.MustCompile(`[^a-z0-9-]+`)
 
 // ObjectName returns a stable, DNS-safe Kubernetes object name built from parts and a hashed key.
@@ -176,20 +158,5 @@ func ObjectName(key string, parts ...string) string {
 	sum := sha256.Sum256([]byte(key))
 	suffix := hex.EncodeToString(sum[:])[:10]
 	base := strings.Trim(dnsUnsafe.ReplaceAllString(strings.ToLower(strings.Join(parts, "-")), "-"), "-")
-	if len(base) > 40 {
-		base = strings.Trim(base[:40], "-")
-	}
-	if base == "" {
-		return suffix
-	}
-	return base + "-" + suffix
-}
-
-// ShortDigest returns the first 12 hex characters of a digest.
-func ShortDigest(d string) string {
-	h := strings.TrimPrefix(d, "sha256:")
-	if len(h) > 12 {
-		return h[:12]
-	}
-	return h
+	return strings.TrimLeft(strings.Trim(base[:min(len(base), 40)], "-")+"-"+suffix, "-")
 }

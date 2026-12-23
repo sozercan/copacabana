@@ -7,16 +7,14 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
-
-	"github.com/sozercan/copacabana/internal/trivy"
 )
 
-func report(vulns ...trivy.Vulnerability) *trivy.Report {
-	return &trivy.Report{Results: []trivy.Result{{Target: "img", Class: "os-pkgs", Vulnerabilities: vulns}}}
+func report(vulns ...Vulnerability) *Report {
+	return &Report{Results: []Result{{Class: "os-pkgs", Vulnerabilities: vulns}}}
 }
 
-func vuln(id, pkg, fixed string) trivy.Vulnerability {
-	return trivy.Vulnerability{VulnerabilityID: id, PkgName: pkg, FixedVersion: fixed}
+func vuln(id, pkg, fixed string) Vulnerability {
+	return Vulnerability{VulnerabilityID: id, PkgName: pkg, FixedVersion: fixed}
 }
 
 func TestCheckScan(t *testing.T) {
@@ -40,7 +38,7 @@ func TestCheckScan(t *testing.T) {
 		}
 	})
 	t.Run("patched image has no OS to assess", func(t *testing.T) {
-		alpine := &trivy.OSInfo{Family: "alpine", Name: "3.18.6"}
+		alpine := OSInfo{Family: "alpine"}
 		withOS := report(vuln("CVE-1", "busybox", "1.2"))
 		withOS.Metadata.OS = alpine
 		noDB := report()
@@ -100,6 +98,9 @@ func TestMaxRevision(t *testing.T) {
 	if got := MaxRevision(tags, "1.25.3"); got != 1 {
 		t.Errorf("MaxRevision(1.25.3) = %d, want 1", got)
 	}
+	if got := MaxRevision([]string{"1.0-2", "1.0-9223372036854775807", "1.0-99999999999999999999"}, "1.0"); got != 2 {
+		t.Errorf("MaxRevision with revisions that have no successor = %d, want 2", got)
+	}
 	if got := MaxRevision(nil, "x"); got != 0 {
 		t.Errorf("MaxRevision(nil) = %d", got)
 	}
@@ -152,6 +153,18 @@ func TestCheckConfig(t *testing.T) {
 	if err := CheckConfig(base, originLabels); err != nil {
 		t.Errorf("Copa's origin labels rejected: %v", err)
 	}
+	empty, err := mutate.ConfigFile(base, func() *v1.ConfigFile {
+		c, _ := base.ConfigFile()
+		c = c.DeepCopy()
+		c.OSFeatures = []string{}
+		return c
+	}())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckConfig(empty, base); err != nil {
+		t.Errorf("empty OS features differ from none: %v", err)
+	}
 	for name, change := range map[string]func(*v1.Config){
 		"cmd":         func(c *v1.Config) { c.Cmd = []string{"sh"} },
 		"healthcheck": func(c *v1.Config) { c.Healthcheck = &v1.HealthConfig{Test: []string{"CMD", "true"}} },
@@ -167,23 +180,14 @@ func TestCheckConfig(t *testing.T) {
 	}
 }
 
-// os/exec copies stdout and stderr concurrently into the same buffer; run with -race.
-func TestTailBufferConcurrentWrites(t *testing.T) {
-	var buf tailBuffer
-	out, errw := multi{&buf}, multi{&buf}
-	done := make(chan struct{})
-	for _, w := range []multi{out, errw} {
-		go func() {
-			for range 1000 {
-				_, _ = w.Write([]byte("0123456789"))
-			}
-			done <- struct{}{}
-		}()
+func TestTailKeepsTheEnd(t *testing.T) {
+	var end tail
+	for range 1000 {
+		_, _ = end.Write([]byte("0123456789"))
 	}
-	<-done
-	<-done
-	if got := len(buf.String()); got != 1500 {
-		t.Fatalf("tail length = %d, want 1500", got)
+	_, _ = end.Write([]byte("the reason"))
+	if len(end) != 1500 || !strings.HasSuffix(string(end), "the reason") {
+		t.Fatalf("kept %d bytes: %s", len(end), end[max(0, len(end)-20):])
 	}
 }
 
