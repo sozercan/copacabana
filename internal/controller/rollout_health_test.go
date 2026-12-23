@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -441,6 +443,23 @@ func TestSucceededRolloutKeepsAliasesCurrent(t *testing.T) {
 	sw := look(t, r, ro).swaps
 	if _, ok := sw.Spec.Images[raw]; !ok {
 		t.Fatalf("%q isn't in %v", raw, sw.Spec.Images)
+	}
+}
+
+// Succeeded rollouts of replaced patches pile up and keep looking for back-out requests, so a look has to be cheap.
+func TestReplacedRolloutReadsLittle(t *testing.T) {
+	ro := rollout()
+	ro.Status.Phase = v1alpha1.RolloutSucceeded
+	r := newController(t, optedInWeb("web", "u1"), swapList(v1alpha1.SwapEntry{Source: src, Selected: &v1alpha1.PatchRef{Digest: otherDigest}}))
+	var lists []string
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+			lists = append(lists, fmt.Sprintf("%T", l))
+			return c.List(ctx, l, opts...)
+		},
+	})
+	if err := step(r, ro); err != nil || !slices.Equal(lists, []string{"*v1.DeploymentList"}) {
+		t.Errorf("listed %v, %v", lists, err)
 	}
 }
 

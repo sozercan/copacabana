@@ -88,7 +88,7 @@ func (r *rolloutPass) deployment(w *v1alpha1.RolloutWorkload) *appsv1.Deployment
 // the workloads are restarted, so Deployments created while the rollout waits for approval are restarted too, and
 // again when recovery starts.
 func (r *rolloutPass) discover() {
-	for _, found := range r.workloads {
+	for _, found := range r.optedInWorkloads(r.ro.Namespace) {
 		uid := string(found.object.GetUID())
 		d, isDeployment := found.object.(*appsv1.Deployment)
 		if r.tracks(uid) || found.kind == "CronJob" || !uses(&found.template.Spec, r.source) || isDeployment && d.DeletionTimestamp != nil {

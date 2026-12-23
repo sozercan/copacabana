@@ -54,10 +54,7 @@ type rolloutPass struct {
 	candidate   v1alpha1.PatchRef
 	namespace   corev1.Namespace
 	swaps       v1alpha1.SwapList // without a resource version if it doesn't exist yet
-	workloads   []workload        // opted in
 	deployments []appsv1.Deployment
-	others      []v1alpha1.PatchRollout // in the namespace
-	sources     []v1alpha1.SourceImage
 	by          string // the Deployment that asks to fail this rollout, if any
 	named       bool   // and whether it names this rollout, see backOutRequest
 }
@@ -113,17 +110,15 @@ func (p *pass) advanceRollout(ro *v1alpha1.PatchRollout) time.Duration {
 	return 0
 }
 
+// lookAt reads what every phase needs. Each succeeded rollout keeps looking for back-out requests, so what only some
+// phases need, such as every SourceImage in the cluster, is read there.
 func (p *pass) lookAt(ro *v1alpha1.PatchRollout) *rolloutPass {
 	r := &rolloutPass{pass: p, ro: ro, status: &ro.Status, source: ro.Spec.Source, candidate: ro.Spec.Candidate}
 	// The SwapList comes first: rollouts save what they're doing before they change it.
 	p.get(&r.swaps, ro.Namespace, v1alpha1.SwapListName)
 	r.swaps.Namespace, r.swaps.Name = ro.Namespace, v1alpha1.SwapListName
-	r.others = slices.DeleteFunc(list[v1alpha1.PatchRolloutList](p, p.Client, client.InNamespace(ro.Namespace)).Items,
-		func(o v1alpha1.PatchRollout) bool { return o.Name == ro.Name })
 	p.get(&r.namespace, "", ro.Namespace)
-	r.workloads = p.optedInWorkloads(ro.Namespace)
 	r.deployments = list[appsv1.DeploymentList](p, p.Client, client.InNamespace(ro.Namespace)).Items
-	r.sources = list[v1alpha1.SourceImageList](p, p.Client).Items
 	return r
 }
 
@@ -147,10 +142,6 @@ func (r *rolloutPass) decide() outcome {
 	case v1alpha1.RolloutRollingBack:
 		return r.rollBack()
 	case v1alpha1.RolloutSucceeded:
-		// The same "true" may have backed out a newer patch already, which put this one back.
-		if r.entry().Selects(r.candidate.Digest) && (r.named || !r.requestHandled()) {
-			return r.unlessBackedOut(r.keep)
-		}
 		return r.keep()
 	case v1alpha1.RolloutRolledBack, v1alpha1.RolloutRecoveryFailed, v1alpha1.RolloutSuperseded:
 		if r.by == "" || r.named {
@@ -165,16 +156,23 @@ func (r *rolloutPass) unlessBackedOut(next func() outcome) outcome {
 	if r.by == "" {
 		return next()
 	}
+	return r.backOut()
+}
+
+func (r *rolloutPass) backOut() outcome {
 	if !r.named {
 		r.status.BackOutBy = r.by
 	}
 	return enter{v1alpha1.RolloutRollingBack, "failed by team request on " + r.by}
 }
 
-// keep looks after a rollout that succeeded: workloads created later can spell the source in a way admission doesn't
-// know yet.
+// keep looks after a rollout that succeeded. It can still be backed out while its candidate is the selected patch, unless
+// the same "true" already backed out a newer one, which put this one back.
 func (r *rolloutPass) keep() outcome {
-	r.refreshAliases()
+	if r.by != "" && r.entry().Selects(r.candidate.Digest) && (r.named || !r.requestHandled()) {
+		return r.backOut()
+	}
+	r.refreshAliases() // workloads created later can spell the source in a way admission doesn't know yet
 	return stay{after: time.Minute}
 }
 
@@ -221,8 +219,12 @@ func (r *rolloutPass) backOutRequest() (by string, named bool) {
 // requestHandled reports whether another rollout of the same source already handled a copa.sh/fail-rollout=true that
 // the team hasn't removed, or is changing the SwapList entry right now, in which case it's too early to tell.
 func (r *rolloutPass) requestHandled() bool {
-	return r.entry().Rollout != "" && r.entry().Rollout != r.ro.Name || slices.ContainsFunc(r.others, func(o v1alpha1.PatchRollout) bool {
-		return o.Spec.Source == r.source && o.Status.BackOutBy != ""
+	if owner := r.entry().Rollout; owner != "" && owner != r.ro.Name {
+		return true
+	}
+	all := list[v1alpha1.PatchRolloutList](r.pass, r.Client, client.InNamespace(r.ro.Namespace)).Items
+	return slices.ContainsFunc(all, func(o v1alpha1.PatchRollout) bool {
+		return o.Name != r.ro.Name && o.Spec.Source == r.source && o.Status.BackOutBy != ""
 	})
 }
 
@@ -261,7 +263,7 @@ func superseded(reason error) outcome {
 // sourceMoved returns errRejected if the reference now points to other content than the candidate was built from. It
 // takes another SourceImage that has the reference: one that merely can't be resolved right now isn't listed anywhere.
 func (r *rolloutPass) sourceMoved() (moved error) {
-	for _, si := range r.sources {
+	for _, si := range list[v1alpha1.SourceImageList](r.pass, r.Client).Items {
 		if !slices.Contains(si.Status.References, r.source) {
 			continue
 		}
@@ -357,7 +359,7 @@ func (r *rolloutPass) rollBack() outcome {
 	if e.Selected != nil {
 		want = targetOf(*e.Selected)
 	}
-	for _, si := range r.sources {
+	for _, si := range list[v1alpha1.SourceImageList](r.pass, r.Client).Items {
 		if si.Spec.Repository+"@"+si.Spec.Digest != want.ref {
 			continue // the fallback can be older than this rollout's source, if the tag moved in between
 		}

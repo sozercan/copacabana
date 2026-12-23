@@ -67,7 +67,7 @@ func (r *rolloutPass) aliases() []string {
 	source, _ := imageref.Parse(r.source)
 	standard := imageref.Aliases(source)
 	var used []string
-	for _, w := range r.workloads {
+	for _, w := range r.optedInWorkloads(r.ro.Namespace) {
 		for _, c := range containers(&w.template.Spec) {
 			if imageref.Canonical(c.Image) == r.source && !slices.Contains(standard, c.Image) {
 				used = append(used, c.Image)
@@ -81,8 +81,11 @@ func (r *rolloutPass) aliases() []string {
 // refreshAliases adds spellings that workloads created since selection use, while this rollout's candidate is
 // selected and no other rollout is changing the entry.
 func (r *rolloutPass) refreshAliases() {
-	e, aliases := r.entry(), r.aliases()
-	if e.Selects(r.candidate.Digest) && (e.Rollout == "" || e.Rollout == r.ro.Name) && !slices.Equal(aliases, e.Aliases) {
+	e := r.entry()
+	if !e.Selects(r.candidate.Digest) || e.Rollout != "" && e.Rollout != r.ro.Name {
+		return
+	}
+	if aliases := r.aliases(); !slices.Equal(aliases, e.Aliases) {
 		e.Aliases = aliases
 		r.saveSwaps(&r.swaps)
 	}
@@ -144,7 +147,7 @@ func (r *rolloutPass) probePod() *corev1.Pod {
 			}},
 		},
 	}
-	for _, w := range r.workloads {
+	for _, w := range r.optedInWorkloads(r.ro.Namespace) {
 		if uses(&w.template.Spec, r.source) {
 			template := w.template.DeepCopy()
 			delete(template.Annotations, v1alpha1.AnnotationSwapped) // admission would skip the containers it names
