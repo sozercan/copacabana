@@ -506,7 +506,7 @@ func TestAdmissionFailureModes(t *testing.T) {
 }
 
 func TestPermissions(t *testing.T) {
-	as := connect(t)
+	admin := connect(t)("")
 	const (
 		yes, no = true, false
 		scan    = "system:serviceaccount:copa-builder:copa-scan"
@@ -551,7 +551,7 @@ func TestPermissions(t *testing.T) {
 			Verb: tc.verb, Group: group, Resource: resource, Subresource: sub, Namespace: tc.ns,
 		}}}
 		eventually(t, func() string {
-			if err := as("").Create(t.Context(), review); err != nil {
+			if err := admin.Create(t.Context(), review); err != nil {
 				return err.Error()
 			}
 			if review.Status.Allowed != tc.want {
