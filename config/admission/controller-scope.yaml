@@ -1,0 +1,155 @@
+# Narrows what the controller's cluster-wide RBAC can be used for: it may only touch opted-in namespaces,
+# create pods only as dry runs, and change only the restart annotation in Deployment pod templates.
+# A compromised or buggy controller can't edit workloads elsewhere or change what they run.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: copa-controller-scope
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+    - apiGroups: ["rollout.copa.sh"]
+      apiVersions: ["v1alpha1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["swaplists"]
+  matchConditions:
+  - name: is-controller
+    expression: request.userInfo.username == "system:serviceaccount:copa-system:copa-rollout-controller"
+  validations:
+  - expression: >-
+      namespaceObject.metadata.?labels.orValue({})[?'copa.sh/patching'].orValue('') == 'enabled'
+    message: "the copa controller may only act in namespaces labelled copa.sh/patching=enabled"
+  - expression: "request.resource.resource != 'pods' || request.dryRun == true"
+    message: "the copa controller may only create pods as a dry run"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: copa-controller-scope
+spec:
+  policyName: copa-controller-scope
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: copa-controller-deployments
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["deployments"]
+  matchConditions:
+  - name: is-controller
+    expression: request.userInfo.username == "system:serviceaccount:copa-system:copa-rollout-controller"
+  # The controller's only Deployment write is the restart annotation that kubectl rollout restart also uses.
+  variables:
+  - name: restartKey
+    expression: "'kubectl.kubernetes.io/restartedAt'"
+  - name: oldAnnotations
+    expression: "oldObject.spec.template.metadata.?annotations.orValue({})"
+  - name: newAnnotations
+    expression: "object.spec.template.metadata.?annotations.orValue({})"
+  validations:
+  - expression: >-
+      namespaceObject.metadata.?labels.orValue({})[?'copa.sh/patching'].orValue('') == 'enabled'
+    message: "the copa controller may only act in namespaces labelled copa.sh/patching=enabled"
+  # Every user-settable field except that annotation must stay the same. Server-managed metadata
+  # (resourceVersion, generation, managedFields) is left out.
+  - expression: >-
+      request.operation == 'UPDATE' &&
+        object.metadata.?labels == oldObject.metadata.?labels &&
+        object.metadata.?annotations == oldObject.metadata.?annotations &&
+        object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
+        object.metadata.?finalizers == oldObject.metadata.?finalizers &&
+        object.spec.?replicas == oldObject.spec.?replicas &&
+        object.spec.selector == oldObject.spec.selector &&
+        object.spec.?strategy == oldObject.spec.?strategy &&
+        object.spec.?minReadySeconds == oldObject.spec.?minReadySeconds &&
+        object.spec.?revisionHistoryLimit == oldObject.spec.?revisionHistoryLimit &&
+        object.spec.?paused == oldObject.spec.?paused &&
+        object.spec.?progressDeadlineSeconds == oldObject.spec.?progressDeadlineSeconds &&
+        object.spec.template.spec == oldObject.spec.template.spec &&
+        object.spec.template.metadata.?labels == oldObject.spec.template.metadata.?labels &&
+        object.spec.template.metadata.?finalizers == oldObject.spec.template.metadata.?finalizers &&
+        variables.newAnnotations.all(k, k == variables.restartKey ||
+          (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.newAnnotations[k])) &&
+        variables.oldAnnotations.all(k, k == variables.restartKey || k in variables.newAnnotations)
+    message: "the copa controller may only set the kubectl.kubernetes.io/restartedAt pod-template annotation on Deployments"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: copa-controller-deployments
+spec:
+  policyName: copa-controller-deployments
+  validationActions: [Deny]
+---
+# The builder namespace has to allow relaxed pods for rootless BuildKit, and Job pods aren't created by the controller
+# itself, so the pod rule above doesn't see them. Limit its Jobs to the shape it really makes: no access to the node,
+# only the known images and identities, and the signing key only in the verifier namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: copa-controller-jobs
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["batch"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["jobs"]
+  matchConditions:
+  - name: is-controller
+    expression: request.userInfo.username == "system:serviceaccount:copa-system:copa-rollout-controller"
+  variables:
+  - name: pod
+    expression: object.spec.template.spec
+  - name: containers
+    expression: variables.pod.containers + variables.pod.?initContainers.orValue([])
+  - name: verifier
+    expression: request.namespace == 'copa-verifier'
+  validations:
+  # The NetworkPolicies select Job pods by this label.
+  - expression: >-
+      object.spec.template.?metadata.?labels.orValue({})[?'copa.sh/stage'].orValue('') in ['scan', 'rescan', 'build', 'verify']
+    message: "copa Job pods must carry their copa.sh/stage label"
+  - expression: >-
+      !variables.pod.?hostNetwork.orValue(false) && !variables.pod.?hostPID.orValue(false) &&
+      !variables.pod.?hostIPC.orValue(false) && !has(variables.pod.nodeName)
+    message: "copa Jobs may not use the host's namespaces or pick a node by name"
+  - expression: >-
+      variables.pod.?volumes.orValue([]).all(v, has(v.emptyDir) || has(v.configMap) ||
+        (has(v.secret) && (v.secret.secretName == 'copa-registry-credentials' ||
+          (variables.verifier && v.secret.secretName == 'copa-signing-key'))))
+    message: "copa Jobs may only mount emptyDirs, ConfigMaps and their own Secrets"
+  - expression: >-
+      variables.containers.all(c, !c.?securityContext.?privileged.orValue(false) &&
+        c.?securityContext.?capabilities.?add.orValue([]).size() == 0 &&
+        !has(c.volumeDevices) && c.?ports.orValue([]).all(p, p.?hostPort.orValue(0) == 0))
+    message: "copa Jobs may not run privileged containers, add capabilities, or use host devices or ports"
+  - expression: >-
+      variables.containers.all(c, c.image == 'WORKER_IMAGE' && c.?command.orValue([]) == ['/usr/local/bin/copa-worker'] ||
+        !variables.verifier && c.image == 'moby/buildkit:v0.33.0-rootless' && !has(c.command))
+    message: "copa Jobs may only run the worker, and BuildKit in the builder namespace"
+  - expression: >-
+      variables.pod.?automountServiceAccountToken.orValue(true) == false &&
+      variables.pod.?serviceAccountName.orValue('') in (variables.verifier ? ['copa-verify'] : ['copa-scan', 'copa-build'])
+    message: "copa Jobs must use a copa Job identity, without its token"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: copa-controller-jobs
+spec:
+  policyName: copa-controller-jobs
+  validationActions: [Deny]

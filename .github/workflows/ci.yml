@@ -1,0 +1,36 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Format
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - name: Generated code and CRDs are up to date
+        run: |
+          go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
+          make generate CONTROLLER_GEN="$(go env GOPATH)/bin/controller-gen"
+          git diff --exit-code
+      - run: make lint
+      - run: go build ./...
+      - run: go test -race ./...
+      - name: Shell scripts
+        run: git ls-files -z '*.sh' hack/kubectl-copa | grep -zv demo-magic.sh | xargs -0 shellcheck -S error
