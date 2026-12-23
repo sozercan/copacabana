@@ -9,14 +9,18 @@ after the image was built. Copacabana finds the images your workloads run, appli
 [Copa](https://github.com/project-copacetic/copacetic), checks and signs the result, and gets it into your pods. Nobody
 has to rebuild anything.
 
+**It all runs inside your cluster:** the controller, the patch builds, and a registry that holds the patched images. You
+don't need a build pipeline or a registry of your own. Only the original images, package updates and vulnerability data
+come from outside.
+
 > [!NOTE]
-> **This is a prototype.** It runs end to end on kind and isn't hardened. Read the [limits](docs/limits.md) before you
-> build on it. Whether patches should reach pods through the image swap shown here or through pull requests is
-> [still open](docs/pilot.md#open-question).
+> **This is a prototype.** It runs end to end on kind and isn't hardened. The deploy script only supports kind, and images
+> that need a login to pull are skipped. Read the [limits](docs/limits.md) before you build on it. Whether patches should
+> reach pods through the image swap shown here or through pull requests is [still open](docs/pilot.md#open-question).
 
 ## How it works
 
-<img src="docs/images/how-it-works.svg" alt="Build once per image: find, scan, patch, then verify and sign into your registry. Roll out per namespace: approve, swap, restart, watch. An unhealthy patch, or a team's undo, brings back the last good image." width="100%">
+<img src="docs/images/how-it-works.svg" alt="Build once per image: find, scan, patch, then verify and sign into the in-cluster registry. Roll out per namespace: approve, swap, restart, watch. An unhealthy patch, or a team's undo, brings back the last good image." width="100%">
 
 Your manifests don't change. The swap happens as each pod starts:
 

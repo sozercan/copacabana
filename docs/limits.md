@@ -18,6 +18,8 @@ What this prototype doesn't do, or does in a way you should know about.
 
 ## Registry
 
+- **Private images are skipped**, even if you supply a login. Anyone who can pull from the patched registry could read
+  the copy, so only images that can be pulled without credentials are patched.
 - The in-cluster Zot runs one replica on a ReadWriteOnce volume. Once patches roll out, new pods depend on it. Accounts
   are htpasswd, not workload identity.
 - Old revisions aren't garbage-collected. If you add retention, keep every revision that a SwapList selects or can go back
