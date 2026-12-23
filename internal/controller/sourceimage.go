@@ -284,11 +284,13 @@ func (r *SourceImageReconciler) schedule(ctx context.Context, si *v1alpha1.Sourc
 	r.created[pb.Name] = createdBuild{source: si.Name, at: time.Now()}
 	r.Recorder.Eventf(si, nil, corev1.EventTypeNormal, "BuildStarted", "Schedule", "%s: %s", reason, pb.Name)
 	if rebuild {
-		p := client.MergeFrom(si.DeepCopy())
-		delete(si.Annotations, AnnotationRebuild)
-		if err := r.Patch(ctx, si, p); err != nil {
+		// Patch a copy: the response replaces the whole object, and si has status changes that aren't saved yet.
+		c := si.DeepCopy()
+		delete(c.Annotations, AnnotationRebuild)
+		if err := r.Patch(ctx, c, client.MergeFrom(si)); err != nil {
 			return true, err
 		}
+		delete(si.Annotations, AnnotationRebuild)
 	}
 	return true, nil
 }

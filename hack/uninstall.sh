@@ -55,7 +55,7 @@ if [ -n "$owners" ] && [ "${RESTART:-false}" = true ]; then
   owners=$(patched_owners)
 fi
 
-for p in copa-swaplist-guard copa-controller-scope copa-controller-deployments; do
+for p in copa-swaplist-guard copa-controller-scope copa-controller-deployments copa-controller-jobs; do
   $K delete validatingadmissionpolicybinding "$p" --ignore-not-found
   $K delete validatingadmissionpolicy "$p" --ignore-not-found
 done

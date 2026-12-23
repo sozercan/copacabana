@@ -29,7 +29,8 @@ entry() { # WANT SOURCE FALLBACK ALIAS
 {apiVersion: rollout.copa.sh/v1alpha1, kind: SwapList, metadata: {name: copa, namespace: t-guard},
  spec: {images: {"$4": "$3"}, entries: [{source: "$2", sourceDigest: "$D", fallback: "$3", aliases: ["$4"]}]}}
 YAML
-  if [ $got = "$1" ]; then echo "  PASS $got: $4 -> $3"; else echo "  FAIL want $1, got $got: $4 -> $3 $(cat "${TMPDIR:-/tmp}/guard.$$")"; fi
+  if [ $got = denied ] && ! grep -q "'copa-swaplist-guard'" "${TMPDIR:-/tmp}/guard.$$"; then got="another error"; fi
+  if [ "$got" = "$1" ]; then echo "  PASS $got: $4 -> $3"; else echo "  FAIL want $1, got $got: $4 -> $3 $(cat "${TMPDIR:-/tmp}/guard.$$")"; fi
   rm -f "${TMPDIR:-/tmp}/guard.$$"
 }
 for a in nginx:1.25.3 library/nginx:1.25.3 docker.io/nginx:1.25.3 docker.io/library/nginx:1.25.3 index.docker.io/nginx:1.25.3 $HUB:1.25.3; do
@@ -43,3 +44,29 @@ entry denied evil.example/nginx:1.25.3 "evil.example/nginx@$D" nginx:1.25.3
 entry denied $HUB:1.25.3 "$HUB@$D" redis:7.2.3
 entry denied index.docker.io/evil/nginx:1.25.3 "index.docker.io/evil/nginx@$D" nginx:1.25.3
 entry denied "$HUB@$D" "$HUB@$D" "redis:1.25.3@$D"
+echo "- which Jobs the controller may create:"
+WORKER=$(kubectl -n copa-system get deploy copa-rollout-controller -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -o -- '--worker-image=[^"]*' | cut -d= -f2-)
+job() { # WANT LABEL NAMESPACE SERVICEACCOUNT IMAGE EXTRA-CONTAINER-FIELDS EXTRA-POD-FIELDS
+  # WANT is "allowed", or part of the policy's message: any other error, such as a bad manifest, isn't a denial.
+  local out
+  if out=$(kubectl create --dry-run=server --as=$SA -f - 2>&1 <<YAML
+{apiVersion: batch/v1, kind: Job, metadata: {name: guard, namespace: $3}, spec: {template: {spec: {
+  restartPolicy: Never, automountServiceAccountToken: false, serviceAccountName: $4,
+  containers: [{name: worker, image: "$5", command: [/usr/local/bin/copa-worker]${6:+, $6}}]${7:+, $7}}}}}
+YAML
+  ); then out=allowed; fi
+  case $out in
+    allowed) [ "$1" = allowed ] && echo "  PASS allowed: $2" || echo "  FAIL allowed: $2" ;;
+    *"'copa-controller-jobs'"*"$1"*) echo "  PASS denied: $2" ;;
+    *) echo "  FAIL $2: want '$1', got: $out" ;;
+  esac
+}
+job allowed "a plain scan" copa-builder copa-scan "$WORKER"
+job allowed "verify with the signing key" copa-verifier copa-verify "$WORKER" "" "volumes: [{name: k, secret: {secretName: copa-signing-key}}]"
+job "privileged containers" "privileged" copa-builder copa-scan "$WORKER" "securityContext: {privileged: true}"
+job "only mount" "host path" copa-builder copa-scan "$WORKER" "" "volumes: [{name: h, hostPath: {path: /}}]"
+job "host's namespaces" "host PID" copa-builder copa-scan "$WORKER" "" "hostPID: true"
+job "only run the worker" "another image" copa-builder copa-scan busybox:1.36.1
+job "Job identity" "another service account" copa-builder default "$WORKER"
+job "only mount" "the signing key outside the verifier" copa-builder copa-scan "$WORKER" "" "volumes: [{name: k, secret: {secretName: copa-signing-key}}]"
+job "only mount" "a service account token" copa-builder copa-scan "$WORKER" "" "volumes: [{name: t, projected: {sources: [{serviceAccountToken: {path: t}}]}}]"

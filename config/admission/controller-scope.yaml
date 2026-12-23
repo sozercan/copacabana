@@ -92,3 +92,60 @@ metadata:
 spec:
   policyName: copa-controller-deployments
   validationActions: [Deny]
+---
+# The builder namespace has to allow relaxed pods for rootless BuildKit, and Job pods aren't created by the controller
+# itself, so the pod rule above doesn't see them. Limit its Jobs to the shape it really makes: no access to the node,
+# only the known images and identities, and the signing key only in the verifier namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: copa-controller-jobs
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["batch"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["jobs"]
+  matchConditions:
+  - name: is-controller
+    expression: request.userInfo.username == "system:serviceaccount:copa-system:copa-rollout-controller"
+  variables:
+  - name: pod
+    expression: object.spec.template.spec
+  - name: containers
+    expression: variables.pod.containers + variables.pod.?initContainers.orValue([])
+  - name: verifier
+    expression: request.namespace == 'copa-verifier'
+  validations:
+  - expression: >-
+      !variables.pod.?hostNetwork.orValue(false) && !variables.pod.?hostPID.orValue(false) &&
+      !variables.pod.?hostIPC.orValue(false) && !has(variables.pod.nodeName)
+    message: "copa Jobs may not use the host's namespaces or pick a node by name"
+  - expression: >-
+      variables.pod.?volumes.orValue([]).all(v, has(v.emptyDir) || has(v.configMap) ||
+        (has(v.secret) && (v.secret.secretName == 'copa-registry-credentials' ||
+          (variables.verifier && v.secret.secretName == 'copa-signing-key'))))
+    message: "copa Jobs may only mount emptyDirs, ConfigMaps and their own Secrets"
+  - expression: >-
+      variables.containers.all(c, !c.?securityContext.?privileged.orValue(false) &&
+        c.?securityContext.?capabilities.?add.orValue([]).size() == 0 &&
+        !has(c.volumeDevices) && c.?ports.orValue([]).all(p, p.?hostPort.orValue(0) == 0))
+    message: "copa Jobs may not run privileged containers, add capabilities, or use host devices or ports"
+  - expression: >-
+      variables.containers.all(c, c.image == 'WORKER_IMAGE' && c.?command.orValue([]) == ['/usr/local/bin/copa-worker'] ||
+        !variables.verifier && c.image == 'moby/buildkit:v0.33.0-rootless' && !has(c.command))
+    message: "copa Jobs may only run the worker, and BuildKit in the builder namespace"
+  - expression: >-
+      variables.pod.?automountServiceAccountToken.orValue(true) == false &&
+      variables.pod.?serviceAccountName.orValue('') in (variables.verifier ? ['copa-verify'] : ['copa-scan', 'copa-build'])
+    message: "copa Jobs must use a copa Job identity, without its token"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: copa-controller-jobs
+spec:
+  policyName: copa-controller-jobs
+  validationActions: [Deny]

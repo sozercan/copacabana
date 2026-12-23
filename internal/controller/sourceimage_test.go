@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -60,5 +61,26 @@ func TestOlderThan(t *testing.T) {
 	}
 	if olderThan(selected, nil) {
 		t.Error("nothing selected")
+	}
+}
+
+// Clearing the rebuild annotation must not undo status changes that aren't saved yet.
+func TestRebuildKeepsUnsavedStatus(t *testing.T) {
+	si := &v1alpha1.SourceImage{ObjectMeta: metav1.ObjectMeta{Name: "nginx", Annotations: map[string]string{AnnotationRebuild: "force"}}}
+	r := &SourceImageReconciler{Client: newRolloutReconciler(t, si.DeepCopy()).Client, Config: &Config{MaxConcurrentBuilds: 1}, Recorder: events.NewFakeRecorder(10)}
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(si), si); err != nil {
+		t.Fatal(err)
+	}
+	si.Status.References = []string{src}
+	si.Status.Current = &v1alpha1.PatchRef{Digest: candidateDigest}
+	if _, err := r.schedule(context.Background(), si, si.Status.Current); err != nil {
+		t.Fatal(err)
+	}
+	if si.Status.Current == nil || si.Annotations[AnnotationRebuild] != "" {
+		t.Fatalf("current %v, annotations %v", si.Status.Current, si.Annotations)
+	}
+	var saved v1alpha1.SourceImage
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(si), &saved); err != nil || saved.Annotations[AnnotationRebuild] != "" {
+		t.Fatalf("saved annotations %v, %v", saved.Annotations, err)
 	}
 }
