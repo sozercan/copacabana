@@ -31,8 +31,8 @@ import (
 	"github.com/sozercan/copacabana/internal/worker"
 )
 
-// These tests install config/ in a real API server and act as the controller, with the objects its code makes.
-// `make test` starts the server. Without KUBEBUILDER_ASSETS they're skipped, except in CI.
+// These tests install config/ in a real API server, which they download once, and act as the controller, with the
+// objects its code makes.
 
 const (
 	controllerUser = "system:serviceaccount:copa-system:copa-rollout-controller"
@@ -91,10 +91,18 @@ func deployedConfig(t *testing.T) *Config {
 	return cfg
 }
 
-var testServer = &envtest.Environment{CRDDirectoryPaths: []string{"../../config/crd"}, ErrorIfCRDPathMissing: true}
+var testServer = &envtest.Environment{
+	CRDDirectoryPaths: []string{"../../config/crd"}, ErrorIfCRDPathMissing: true,
+	DownloadBinaryAssets: true, DownloadBinaryAssetsVersion: "v1.37.0",
+}
 
 // startServer starts the API server and installs config/ in it, once.
 var startServer = sync.OnceValues(func() (*rest.Config, error) {
+	dir, err := envtest.SetupEnvtestDefaultBinaryAssetsDirectory()
+	if err != nil {
+		return nil, err
+	}
+	testServer.BinaryAssetsDirectory = dir
 	cfg, err := testServer.Start()
 	if err != nil {
 		return nil, err
@@ -129,12 +137,6 @@ func TestMain(m *testing.M) {
 // connect returns a function that connects to the API server as a user, or as an administrator.
 func connect(t *testing.T) (as func(user string, groups ...string) client.Client) {
 	t.Helper()
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		if os.Getenv("CI") != "" {
-			t.Fatal("KUBEBUILDER_ASSETS isn't set; run make test")
-		}
-		t.Skip("needs an API server; run make test")
-	}
 	cfg, err := startServer()
 	if err != nil {
 		t.Fatal(err)
@@ -333,6 +335,7 @@ func TestSwapListGuard(t *testing.T) {
 		}},
 		"fallback not pinned":       {controllerUser, badTarget, entry(nginx+":1.25.3", nginx+":1.25.3", "nginx:1.25.3")},
 		"fallback elsewhere":        {controllerUser, badTarget, entry(nginx+":1.25.3", "evil.example/nginx@"+zeros, "nginx:1.25.3")},
+		"half-long alias":           {controllerUser, "", entry(nginx+":1.25.3", pinned, "library/nginx:1.25.3")},
 		"tag@digest alias":          {controllerUser, "", entry(pinned, pinned, "nginx:1.25.3@"+zeros)},
 		"digest alias":              {controllerUser, "", entry(pinned, pinned, "nginx@"+zeros)},
 		"other registry":            {controllerUser, "", entry("kind-registry:5000/library/nginx:1", "kind-registry:5000/library/nginx@"+zeros, "kind-registry:5000/library/nginx:1")},

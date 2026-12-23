@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -205,5 +206,23 @@ func TestRestartLimit(t *testing.T) {
 	}
 	if restarting != 2 {
 		t.Fatalf("%d workloads restarting, want 2", restarting)
+	}
+}
+
+// Whatever a status message quotes, it can't make the PatchRollout too large to save.
+func TestStatusMessagesAreBounded(t *testing.T) {
+	d := optedInWeb("web", "u1")
+	d.Name = "web-" + strings.Repeat("x", 5000)
+	d.Annotations = map[string]string{v1alpha1.AnnotationFailRollout: "true"}
+	c := newController(t, d)
+	ro := rollout()
+	ro.Status.Phase = v1alpha1.RolloutAwaitingApproval
+	ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "other", UID: "u2", Phase: v1alpha1.WorkloadFailed, Message: strings.Repeat("y", 5000)}}
+	p := newPass(c)
+	if p.stepRollout(ro); p.err != nil || !strings.HasPrefix(ro.Status.Message, "on hold") {
+		t.Fatalf("%s, %v", ro.Status.Message, p.err)
+	}
+	if len(ro.Status.Message) > 700 || len(ro.Status.Workloads[0].Message) > 700 {
+		t.Errorf("messages of %d and %d bytes", len(ro.Status.Message), len(ro.Status.Workloads[0].Message))
 	}
 }
