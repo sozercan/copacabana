@@ -93,8 +93,9 @@ func TestRegistryAccounts(t *testing.T) {
 	for repository, writer := range map[string]string{"staging/**": "builder", "patched/**": "verifier"} {
 		rule := repositories[repository]
 		for _, p := range rule.Policies {
-			if writes := slices.Contains(p.Actions, "create") || slices.Contains(p.Actions, "update"); writes && !slices.Equal(p.Users, []string{writer}) {
-				t.Errorf("%v may write %s", p.Users, repository)
+			// Deleting counts: pods need the images they were patched to.
+			if !slices.Equal(p.Actions, []string{"read"}) && !slices.Equal(p.Users, []string{writer}) {
+				t.Errorf("%v may %v %s", p.Users, p.Actions, repository)
 			}
 		}
 		for _, action := range slices.Concat(rule.DefaultPolicy, rule.AnonymousPolicy) {

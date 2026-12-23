@@ -19,6 +19,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
@@ -145,7 +146,7 @@ func connect(t *testing.T) (as func(user string, groups ...string) client.Client
 		t.Helper()
 		cfg := rest.CopyConfig(cfg)
 		if user != "" {
-			cfg.Impersonate = rest.ImpersonationConfig{UserName: user, Groups: append(groups, "system:authenticated")}
+			cfg.Impersonate = rest.ImpersonationConfig{UserName: user, Groups: append(groups, groupsOf(user)...)}
 		}
 		c, err := client.New(cfg, client.Options{Scheme: testScheme(t)})
 		if err != nil {
@@ -153,6 +154,15 @@ func connect(t *testing.T) (as func(user string, groups ...string) client.Client
 		}
 		return c
 	}
+}
+
+// groupsOf returns the groups that the API server puts a user in when it authenticates.
+func groupsOf(user string) []string {
+	if account, ok := strings.CutPrefix(user, "system:serviceaccount:"); ok {
+		ns, _, _ := strings.Cut(account, ":")
+		return []string{"system:serviceaccounts", "system:serviceaccounts:" + ns, "system:authenticated"}
+	}
+	return []string{"system:authenticated"}
 }
 
 func newNamespace(t *testing.T, admin client.Client, optedIn bool) string {
@@ -301,6 +311,8 @@ func TestAdmissionSwapsOnlyWhatIsSelected(t *testing.T) {
 func TestSwapListGuard(t *testing.T) {
 	as := connect(t)
 	ns := newNamespace(t, as(""), true)
+	stored := nginxSwaps(newNamespace(t, as(""), true))
+	expect(t, "storing a SwapList", "", func() error { return as(controllerUser).Create(t.Context(), stored) })
 	entry := func(source, fallback, alias string) func(*v1alpha1.SwapList) {
 		return func(s *v1alpha1.SwapList) {
 			s.Spec.Entries = []v1alpha1.SwapEntry{{Source: source, SourceDigest: zeros, Fallback: fallback, Aliases: []string{alias}}}
@@ -354,6 +366,9 @@ func TestSwapListGuard(t *testing.T) {
 		tc.change(swaps)
 		as := as(tc.user, "system:masters") // so that only the policy can say no
 		expect(t, name, tc.want, func() error { return as.Create(t.Context(), swaps.DeepCopy(), client.DryRunAll) })
+		update := stored.DeepCopy()
+		update.Spec = swaps.Spec
+		expect(t, name+", as an update", tc.want, func() error { return as.Update(t.Context(), update.DeepCopy(), client.DryRunAll) })
 	}
 	many := nginxSwaps(ns) // a check that isn't linear exceeds the CEL budget
 	for i := range 500 {
@@ -374,6 +389,13 @@ func TestControllerCanOnlyRestartOptedInDeployments(t *testing.T) {
 	expect(t, "real pod", "only create pods as a dry run", func() error { return ctl.Create(ctx, testPod(ns, nil, "", "nginx:1.25.3")) })
 	expect(t, "pod elsewhere", "namespaces labelled", func() error { return ctl.Create(ctx, testPod(closed, nil, "", "nginx:1.25.3"), client.DryRunAll) })
 	expect(t, "SwapList elsewhere", "namespaces labelled", func() error { return ctl.Create(ctx, nginxSwaps(closed), client.DryRunAll) })
+	left := newNamespace(t, admin, true) // it opts out later, and keeps its SwapList
+	swaps := nginxSwaps(left)
+	expect(t, "SwapList", "", func() error { return ctl.Create(ctx, swaps) })
+	if err := admin.Patch(ctx, &corev1.Namespace{Name: left}, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":null}}`))); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "SwapList of a namespace that opted out", "namespaces labelled", func() error { return ctl.Update(ctx, swaps.DeepCopy(), client.DryRunAll) })
 
 	const onlyRestart = "may only set the kubectl.kubernetes.io/restartedAt"
 	for name, tc := range map[string]struct {
@@ -490,8 +512,8 @@ func TestPermissions(t *testing.T) {
 		user, verb, resource, ns string
 		want                     bool
 	}{
+		{controllerUser, "patch", "apps/deployments", "team", yes}, // first, so that the roles are in use when others are denied
 		{controllerUser, "get", "secrets", "", no},
-		{controllerUser, "patch", "apps/deployments", "team", yes},
 		{controllerUser, "update", "apps/deployments", "team", no},
 		{controllerUser, "delete", "apps/deployments", "team", no},
 		{controllerUser, "patch", "apps/statefulsets", "team", no},
@@ -511,7 +533,7 @@ func TestPermissions(t *testing.T) {
 			group, resource = "", tc.resource
 		}
 		resource, sub, _ := strings.Cut(resource, "/")
-		review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{User: tc.user, ResourceAttributes: &authorizationv1.ResourceAttributes{
+		review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{User: tc.user, Groups: groupsOf(tc.user), ResourceAttributes: &authorizationv1.ResourceAttributes{
 			Verb: tc.verb, Group: group, Resource: resource, Subresource: sub, Namespace: tc.ns,
 		}}}
 		eventually(t, func() string {
