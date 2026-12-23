@@ -2,11 +2,15 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/v1/random"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
 	"github.com/sozercan/copacabana/internal/imageref"
@@ -62,6 +66,57 @@ func TestOlderThan(t *testing.T) {
 	}
 	if olderThan(&selected, nil) {
 		t.Error("nothing selected")
+	}
+}
+
+// Every write to a SourceImage has its patches verified again, and any Deployment in the cluster triggers an inventory
+// pass. So a pass that finds nothing new must not write.
+func TestInventoryWritesOnlyChanges(t *testing.T) {
+	ctx := context.Background()
+	f := newCatalogFixture(t)
+	host, _, _ := strings.Cut(f.repo, "/")
+	image, err := random.Image(64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := optedInWeb("web", "u1")
+	for i, tag := range []string{":1.25.3", ":1.25.4"} { // two references with the same content
+		if err := f.reg.Push(ctx, host+"/nginx"+tag, image); err != nil {
+			t.Fatal(err)
+		}
+		web.Spec.Template.Spec.Containers = append(web.Spec.Template.Spec.Containers[:i], corev1.Container{Name: "c" + tag[1:], Image: host + "/nginx" + tag})
+	}
+	c := newController(t, web)
+	c.registry, c.config.ResolveInterval = f.reg, time.Hour
+	c.resolved.ttl, c.public.ttl = time.Hour, time.Hour
+	inventory := func() v1alpha1.SourceImage {
+		t.Helper()
+		if _, err := c.reconcileInventory(ctx, reconcile.Request{}); err != nil {
+			t.Fatal(err)
+		}
+		found := list[v1alpha1.SourceImageList](newPass(c), c).Items
+		if len(found) != 1 {
+			t.Fatalf("%d SourceImages, want 1", len(found))
+		}
+		return found[0]
+	}
+	first := inventory()
+	if first.Status.LastResolved == nil || len(first.Status.References) != 2 {
+		t.Fatalf("status %+v", first.Status)
+	}
+	for key, r := range c.resolved.entries { // as if it was a while ago
+		r.value.At = r.value.At.Add(-time.Minute)
+		c.resolved.entries[key] = r
+	}
+	first = inventory()
+	for range 5 { // map order must not matter
+		if again := inventory(); again.ResourceVersion != first.ResourceVersion {
+			t.Fatalf("written again without a change: %+v, was %+v", again.Status, first.Status)
+		}
+	}
+	clear(c.resolved.entries)
+	if again := inventory(); !first.Status.LastResolved.Before(again.Status.LastResolved) {
+		t.Errorf("resolved again, but lastResolved is still %v", again.Status.LastResolved)
 	}
 }
 

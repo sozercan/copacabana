@@ -148,6 +148,9 @@ func (p *pass) sourcesInUse() map[string]*source {
 			sources[key] = &source{repository: r.image.Repository, resolved: *resolved}
 		}
 		s := sources[key]
+		if resolved.At.After(s.resolved.At) {
+			s.resolved.At = resolved.At
+		}
 		s.workloads = append(s.workloads, r.workloads...)
 		if imageref.FloatingTag(r.image) && !p.isExact(r.image) {
 			s.floating = append(s.floating, name)
@@ -234,7 +237,7 @@ func (p *pass) recordSource(si *v1alpha1.SourceImage, name string, s *source) {
 		si.Spec.Platforms = s.resolved.Platforms
 		p.patch(si, before)
 	}
-	before := client.MergeFrom(si.DeepCopy())
+	before := si.DeepCopy()
 	slices.Sort(s.references)
 	slices.Sort(s.floating)
 	slices.SortFunc(s.workloads, func(a, b v1alpha1.WorkloadRef) int {
@@ -254,7 +257,10 @@ func (p *pass) recordSource(si *v1alpha1.SourceImage, name string, s *source) {
 		si.Status.Gap = ""
 	}
 	if !unused {
-		si.Status.LastResolved = new(metav1.Now())
+		si.Status.LastResolved = new(metav1.NewTime(s.resolved.At).Rfc3339Copy()) // as precise as it's saved
 	}
-	p.do(func() error { return p.Status().Patch(p.ctx, si, before) })
+	// Any Deployment in the cluster triggers this, and each write has the source's patches verified again.
+	if !equality.Semantic.DeepEqual(before.Status, si.Status) {
+		p.do(func() error { return p.Status().Patch(p.ctx, si, client.MergeFrom(before)) })
+	}
 }
