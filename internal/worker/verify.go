@@ -114,7 +114,7 @@ func Verify(ctx context.Context, reg *registry.Client, sc trivy.Scanner, spec Ve
 		if p.VEXRef == "" {
 			continue
 		}
-		vex, err := reg.FetchArtifact(ctx, p.VEXRef)
+		vex, err := reg.FetchArtifact(ctx, p.VEXRef, registry.MaxReport)
 		if err != nil {
 			return nil, err
 		}
@@ -191,7 +191,7 @@ func verifyPlatform(ctx context.Context, reg *registry.Client, sc trivy.Scanner,
 		return nil, nil, err
 	}
 
-	srcRaw, err := reg.FetchArtifact(ctx, p.ReportRef)
+	srcRaw, err := reg.FetchArtifact(ctx, p.ReportRef, registry.MaxReport)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -201,7 +201,7 @@ func verifyPlatform(ctx context.Context, reg *registry.Client, sc trivy.Scanner,
 	}
 	claimed := map[string]bool{}
 	if p.VEXRef != "" {
-		vex, err := reg.FetchArtifact(ctx, p.VEXRef)
+		vex, err := reg.FetchArtifact(ctx, p.VEXRef, registry.MaxReport)
 		if err != nil {
 			return nil, nil, err
 		}

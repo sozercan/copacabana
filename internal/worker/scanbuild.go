@@ -58,7 +58,7 @@ func Build(ctx context.Context, reg *registry.Client, o BuildOptions) (*BuildRes
 	if o.WorkDir == "" {
 		o.WorkDir = os.TempDir()
 	}
-	report, err := reg.FetchArtifact(ctx, o.ReportRef)
+	report, err := reg.FetchArtifact(ctx, o.ReportRef, registry.MaxReport)
 	if err != nil {
 		return nil, err
 	}

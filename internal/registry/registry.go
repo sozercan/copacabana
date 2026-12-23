@@ -37,6 +37,13 @@ const (
 	MediaTypeDSSE   = "application/vnd.dsse.envelope.v1+json"
 )
 
+// Size limits for FetchArtifact. The controller reads attestations, with little memory. Jobs read reports and VEX
+// documents, which can list thousands of findings.
+const (
+	MaxAttestation = 8 << 20
+	MaxReport      = 512 << 20
+)
+
 // Client talks to registries. Hosts listed as insecure are reached over plain HTTP.
 type Client struct {
 	insecure map[string]bool
@@ -314,7 +321,9 @@ func (c *Client) PushArtifact(ctx context.Context, repo, artifactType, mediaType
 }
 
 // FetchArtifact returns the first blob of an artifact.
-func (c *Client) FetchArtifact(ctx context.Context, ref string) ([]byte, error) {
+//
+// It fails if the blob is larger than limit: some artifacts are read before anything about them is trusted.
+func (c *Client) FetchArtifact(ctx context.Context, ref string, limit int64) ([]byte, error) {
 	r, err := c.ParseRef(ref)
 	if err != nil {
 		return nil, err
@@ -339,7 +348,14 @@ func (c *Client) FetchArtifact(ctx context.Context, ref string) ([]byte, error) 
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(rc)
+	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("artifact %s is larger than %d bytes", ref, limit)
+	}
+	return data, nil
 }
 
 // Referrers lists referrers of a pinned manifest with the given artifact type.

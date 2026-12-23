@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 
@@ -15,6 +16,9 @@ import (
 	"github.com/sozercan/copacabana/internal/attest"
 	"github.com/sozercan/copacabana/internal/registry"
 )
+
+// registryTimeout limits one lookup, so that a registry that stops answering doesn't hold up every other image.
+const registryTimeout = time.Minute
 
 // Catalog finds verified patches in the patched repository.
 type Catalog struct {
@@ -29,6 +33,8 @@ var patchTag = regexp.MustCompile(`^(.+)-(\d+)$`)
 // and covers every required platform. It returns nil when there is none. A non-nil error with a non-nil
 // patch means newer revisions failed verification.
 func (c *Catalog) Latest(ctx context.Context, sourceRepo, sourceDigest, reference string, sourcePlatforms []v1alpha1.PlatformDigest) (*v1alpha1.PatchRef, error) {
+	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
 	repo := c.Config.PatchedRepository(sourceRepo)
 	tags, err := c.Registry.ListTags(ctx, repo)
 	if err != nil {
@@ -88,6 +94,8 @@ var errRejected = errors.New("patch rejected")
 // Recheck verifies a patch that was found earlier. The trusted key can have changed since. The error is errRejected
 // if it definitely can't be used, and something else if that couldn't be determined.
 func (c *Catalog) Recheck(ctx context.Context, patch v1alpha1.PatchRef, sourceDigest string, sourcePlatforms []v1alpha1.PlatformDigest) error {
+	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
 	repo := attest.SubjectName(patch.Ref)
 	ref, err := c.verifyAt(ctx, repo, repo+"@"+patch.Digest, patch.Tag, sourceDigest, sourcePlatforms)
 	if registry.IsNotFound(err) || err == nil && ref == nil {
@@ -129,7 +137,7 @@ func (c *Catalog) verifyAt(ctx context.Context, repo, at, tag, sourceDigest stri
 	}
 	var unread error
 	for _, r := range refs {
-		env, err := c.Registry.FetchArtifact(ctx, repo+"@"+r.Digest.String())
+		env, err := c.Registry.FetchArtifact(ctx, repo+"@"+r.Digest.String(), registry.MaxAttestation)
 		if err != nil {
 			unread = err
 			continue

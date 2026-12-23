@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
@@ -111,6 +112,35 @@ func TestReleaseMoved(t *testing.T) {
 		}
 		if len(got.Spec.Entries) != tc.want || len(got.Spec.Images) != tc.want || got.Spec.Images["redis:7.2.3"] != otherRef {
 			t.Errorf("%s: entries %d, images %v", name, len(got.Spec.Entries), got.Spec.Images)
+		}
+	}
+}
+
+// Only a scan of the source itself shows that it's clean, not one of a patch, or an older one.
+func TestSourceIsClean(t *testing.T) {
+	zero, some := 0, 3
+	build := func(name string, minute int, phase v1alpha1.BuildPhase, p v1alpha1.PlatformBuild) *v1alpha1.PatchBuild {
+		return &v1alpha1.PatchBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "copa-builder", Labels: map[string]string{v1alpha1.LabelSourceImage: "nginx"},
+				CreationTimestamp: metav1.Date(2026, 1, 1, 0, minute, 0, 0, time.UTC)},
+			Status: v1alpha1.PatchBuildStatus{Phase: phase, Platforms: []v1alpha1.PlatformBuild{p}},
+		}
+	}
+	clean := build("a", 1, v1alpha1.BuildNothingToFix, v1alpha1.PlatformBuild{Fixable: &zero})
+	for name, tc := range map[string]struct {
+		builds []client.Object
+		want   bool
+	}{
+		"none":              {nil, false},
+		"source scanned":    {[]client.Object{clean}, true},
+		"patch rescanned":   {[]client.Object{clean, build("b", 2, v1alpha1.BuildNothingToFix, v1alpha1.PlatformBuild{BaselineFixable: &zero})}, false},
+		"newer has fixes":   {[]client.Object{clean, build("b", 2, v1alpha1.BuildFailed, v1alpha1.PlatformBuild{Fixable: &some})}, false},
+		"clean one is last": {[]client.Object{clean, build("b", 0, v1alpha1.BuildFailed, v1alpha1.PlatformBuild{Fixable: &some})}, true},
+	} {
+		r := &SourceImageReconciler{Client: newRolloutReconciler(t, tc.builds...).Client, Config: &Config{BuilderNamespace: "copa-builder"}}
+		si := &v1alpha1.SourceImage{ObjectMeta: metav1.ObjectMeta{Name: "nginx"}}
+		if got, err := r.sourceIsClean(context.Background(), si); err != nil || got != tc.want {
+			t.Errorf("%s: %v, %v; want %v", name, got, err, tc.want)
 		}
 	}
 }

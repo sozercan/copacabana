@@ -41,7 +41,7 @@ func main() {
 	if len(refs) == 0 {
 		log.Fatalf("%s has no attestation", pinned)
 	}
-	env, err := reg.FetchArtifact(ctx, *repo+"@"+refs[0].Digest.String())
+	env, err := reg.FetchArtifact(ctx, *repo+"@"+refs[0].Digest.String(), registry.MaxAttestation)
 	must(err)
 
 	// -3: replay the genuine envelope onto a different index.

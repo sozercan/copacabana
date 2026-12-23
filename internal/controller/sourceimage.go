@@ -145,9 +145,15 @@ func (r *SourceImageReconciler) Reconcile(ctx context.Context, req reconcile.Req
 	}
 
 	// There won't be a patch for a source with nothing to fix, so nothing would replace one of older content.
-	if r.Config.Mode != ModeReportOnly && ref == nil && !building && si.Status.Gap == "" && si.Status.Fixable != nil && *si.Status.Fixable == 0 {
-		if err := r.releaseMoved(ctx, &si); err != nil {
+	if r.Config.Mode != ModeReportOnly && ref == nil && catalogErr == nil && !building {
+		clean, err := r.sourceIsClean(ctx, &si)
+		if err != nil {
 			return ctrl.Result{}, err
+		}
+		if clean {
+			if err := r.releaseMoved(ctx, &si); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 	}
 
@@ -409,6 +415,25 @@ func (r *SourceImageReconciler) ensureRollouts(ctx context.Context, si *v1alpha1
 		}
 	}
 	return nil
+}
+
+// sourceIsClean reports whether the newest build scanned the source itself and found nothing to fix. A rescan of a
+// patch says nothing about the source it was built from.
+func (r *SourceImageReconciler) sourceIsClean(ctx context.Context, si *v1alpha1.SourceImage) (bool, error) {
+	var builds v1alpha1.PatchBuildList
+	if err := r.List(ctx, &builds, client.InNamespace(r.Config.BuilderNamespace), client.MatchingLabels{v1alpha1.LabelSourceImage: si.Name}); err != nil {
+		return false, err
+	}
+	var last *v1alpha1.PatchBuild
+	for i := range builds.Items {
+		if b := &builds.Items[i]; last == nil || b.CreationTimestamp.After(last.CreationTimestamp.Time) {
+			last = b
+		}
+	}
+	if last == nil || last.Status.Phase != v1alpha1.BuildNothingToFix || len(last.Status.Platforms) == 0 {
+		return false, nil
+	}
+	return !slices.ContainsFunc(last.Status.Platforms, func(p v1alpha1.PlatformBuild) bool { return p.Fixable == nil || *p.Fixable != 0 }), nil
 }
 
 // releaseMoved removes SwapList entries that still map this source's references to a patch of what they pointed to

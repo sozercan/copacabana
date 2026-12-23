@@ -266,6 +266,8 @@ func (r *InventoryReconciler) resolve(ctx context.Context, ref string) (*registr
 	if ok && time.Since(c.at) < r.Config.ResolveInterval {
 		return c.res, c.err
 	}
+	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
 	res, err := r.Registry.Resolve(ctx, ref, r.Config.Platforms)
 	r.mu.Lock()
 	r.cache[ref] = cachedResolve{at: time.Now(), res: res, err: err}
@@ -284,6 +286,8 @@ func (r *InventoryReconciler) isPublic(ctx context.Context, pinned string) (bool
 	if ok && time.Since(c.at) < r.Config.ResolveInterval {
 		return c.public, c.err
 	}
+	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
 	public, err := r.Registry.Public(ctx, pinned)
 	r.mu.Lock()
 	r.public[pinned] = cachedPublic{at: time.Now(), public: public, err: err}
