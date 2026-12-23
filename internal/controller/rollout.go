@@ -141,6 +141,16 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 
+	if ro.Status.Phase == v1alpha1.RolloutAwaitingApproval {
+		if err := r.sourceMoved(ctx, ro); errors.Is(err, errRejected) {
+			ro.Status.Phase = v1alpha1.RolloutSuperseded
+			ro.Status.Message = "not selected: " + err.Error()
+			return ctrl.Result{}, nil
+		} else if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	// A team can fail the rollout for its group during an incident. This also works after success,
 	// as long as this rollout's candidate is still the selected patch.
 	if ro.Status.Phase != v1alpha1.RolloutRollingBack && ro.Status.Phase != "" {
@@ -528,6 +538,9 @@ func (r *RolloutReconciler) selectCandidate(ctx context.Context, ro *v1alpha1.Pa
 const maxOlder = 3
 
 func (r *RolloutReconciler) recheckCandidate(ctx context.Context, ro *v1alpha1.PatchRollout) error {
+	if err := r.sourceMoved(ctx, ro); err != nil {
+		return err
+	}
 	if r.Catalog == nil {
 		return nil
 	}
@@ -536,6 +549,29 @@ func (r *RolloutReconciler) recheckCandidate(ctx context.Context, ro *v1alpha1.P
 		return err
 	}
 	return r.Catalog.Recheck(ctx, ro.Spec.Candidate, ro.Spec.SourceDigest, si.Spec.Platforms)
+}
+
+// sourceMoved returns errRejected if the reference now points to other content than the candidate was built from. It
+// takes another SourceImage that has the reference: one that merely can't be resolved right now isn't listed anywhere.
+func (r *RolloutReconciler) sourceMoved(ctx context.Context, ro *v1alpha1.PatchRollout) error {
+	var sources v1alpha1.SourceImageList
+	if err := r.List(ctx, &sources); err != nil {
+		return err
+	}
+	moved := ""
+	for _, si := range sources.Items {
+		if !slices.Contains(si.Status.References, ro.Spec.Source) {
+			continue
+		}
+		if si.Spec.Digest == ro.Spec.SourceDigest {
+			return nil
+		}
+		moved = si.Spec.Digest
+	}
+	if moved != "" {
+		return fmt.Errorf("%w: %s now points to %s", errRejected, ro.Spec.Source, moved)
+	}
+	return nil
 }
 
 // blockedBy returns a rollout that is restarting or recovering a Deployment this rollout would also restart. If both
@@ -1049,6 +1085,10 @@ func (r *RolloutReconciler) progress(ctx context.Context, ro *v1alpha1.PatchRoll
 		if err != nil {
 			return false, "", err
 		}
+		if problem == noPodsSeen { // not healthy yet; the deadline limits how long this can last
+			w.ReadySince, w.Message = nil, problem
+			continue
+		}
 		if problem != "" {
 			w.Phase, w.Message = v1alpha1.WorkloadFailed, problem
 			return false, w.Name + ": " + problem, nil
@@ -1169,6 +1209,10 @@ func rolledOut(d *appsv1.Deployment) bool {
 		d.Status.AvailableReplicas == want
 }
 
+// noPodsSeen is what checkPods reports when the Deployment says it has pods and none are listed. Pods and Deployments
+// are cached separately, and after an eviction only terminating pods can be left for a moment, so it isn't a failure.
+const noPodsSeen = "no pods from the restart found"
+
 // checkPods verifies that containers asking for source run the target image in the Deployment's new pods, both in
 // the admitted spec and at runtime. Containers with other images belong to other rollouts, or to none.
 // It returns the total restart count of the containers it checked.
@@ -1220,7 +1264,7 @@ func (r *RolloutReconciler) checkPods(ctx context.Context, d *appsv1.Deployment,
 	}
 	// None are expected when scaled to zero, whatever the status still says.
 	if checked == 0 && ptr.Deref(d.Spec.Replicas, 1) > 0 && d.Status.AvailableReplicas > 0 {
-		return 0, "no pods from the restart found", nil
+		return 0, noPodsSeen, nil
 	}
 	return restarts, "", nil
 }
@@ -1288,15 +1332,16 @@ func (r *RolloutReconciler) soakCheck(ctx context.Context, ro *v1alpha1.PatchRol
 		if err != nil {
 			return "", err
 		}
-		if problem != "" {
+		unseen := problem == noPodsSeen // counts as unavailable
+		if problem != "" && !unseen {
 			return w.Name + ": " + problem, nil
 		}
-		if newRestarts(w, restarts) {
+		if !unseen && newRestarts(w, restarts) {
 			return w.Name + ": containers restarted after the patch", nil
 		}
 		desired := ptr.Deref(d.Spec.Replicas, 1)
 		switch {
-		case d.Status.AvailableReplicas >= desired:
+		case d.Status.AvailableReplicas >= desired && !unseen:
 			w.UnavailableSince = nil
 		case w.UnavailableSince == nil:
 			w.UnavailableSince = ptr.To(metav1.Now())

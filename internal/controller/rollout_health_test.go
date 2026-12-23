@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -822,6 +823,55 @@ func TestDeadlineIsForBecomingReady(t *testing.T) {
 		_, failed, err := r.progress(ctx, ro, target{ref: wantRef, digests: []string{candidateDigest}})
 		if err != nil || want == "" && failed != "" || !strings.Contains(failed, want) {
 			t.Errorf("ready %v: %q, %v", ready, failed, err)
+		}
+	}
+}
+
+// Pods that aren't listed for a moment are neither a failure nor healthy, and don't reset the restart count.
+func TestNoPodsSeenIsNotAFailure(t *testing.T) {
+	ctx := context.Background()
+	r, ro := soaking(t, 2, 2, 0)
+	w := &ro.Status.Workloads[0]
+	w.RestartBaseline = ptr.To[int32](3)
+	if err := r.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "team"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.step(ctx, ro); err != nil {
+		t.Fatal(err)
+	}
+	if ro.Status.Phase != v1alpha1.RolloutSoaking || w.UnavailableSince == nil || *w.RestartBaseline != 3 {
+		t.Fatalf("soak: %s, unavailable since %v, baseline %d", ro.Status.Phase, w.UnavailableSince, *w.RestartBaseline)
+	}
+	w.UnavailableSince = ptr.To(metav1.NewTime(time.Now().Add(-time.Hour)))
+	if failed, err := r.soakCheck(ctx, ro); err != nil || failed == "" {
+		t.Fatalf("never seen: %q, %v", failed, err)
+	}
+}
+
+// A rollout that waits for approval ends when its tag moves, but not when the tag can't be resolved for a while.
+func TestWaitingRolloutEndsWhenTagMoves(t *testing.T) {
+	ctx := context.Background()
+	source := func(name, digest string, refs ...string) *v1alpha1.SourceImage {
+		return &v1alpha1.SourceImage{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.SourceImageSpec{Digest: digest},
+			Status: v1alpha1.SourceImageStatus{References: refs}}
+	}
+	for name, tc := range map[string]struct {
+		sources []client.Object
+		want    v1alpha1.RolloutPhase
+	}{
+		"same":       {[]client.Object{source("a", candidateDigest, src)}, v1alpha1.RolloutSelecting},
+		"moved":      {[]client.Object{source("a", candidateDigest), source("b", otherDigest, src)}, v1alpha1.RolloutSuperseded},
+		"unresolved": {[]client.Object{source("a", candidateDigest)}, v1alpha1.RolloutSelecting},
+	} {
+		r := newRolloutReconciler(t, tc.sources...)
+		ro := rollout()
+		ro.Spec.SourceDigest = candidateDigest
+		ro.Status.Phase = v1alpha1.RolloutAwaitingApproval // the test namespace approves automatically
+		if _, err := r.step(ctx, ro); err != nil || ro.Status.Phase != tc.want {
+			t.Errorf("%s: %s (%s), %v", name, ro.Status.Phase, ro.Status.Message, err)
+		}
+		if err := r.recheckCandidate(ctx, ro); errors.Is(err, errRejected) != (tc.want == v1alpha1.RolloutSuperseded) {
+			t.Errorf("%s: before selection: %v", name, err)
 		}
 	}
 }

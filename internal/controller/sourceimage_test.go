@@ -21,6 +21,7 @@ func TestEnsureRolloutsWhenTagReturns(t *testing.T) {
 		want         int
 	}{
 		"tag came back":             {v1alpha1.RolloutSucceeded, otherDigest, 2},
+		"never selected before":     {v1alpha1.RolloutSuperseded, otherDigest, 2},
 		"failed here before":        {v1alpha1.RolloutRolledBack, otherDigest, 1},
 		"newer patch of the source": {v1alpha1.RolloutSucceeded, catalogSourceDigest, 1},
 	} {

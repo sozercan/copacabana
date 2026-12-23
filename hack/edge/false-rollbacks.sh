@@ -12,6 +12,7 @@
 #   t-optout    the namespace opts out during the soak: paused, then finishes after opting in again
 #   t-crash     every controller replica is killed during the restart and again during a back-out
 #   t-moves     the tag moves to other content and back: patched each time
+#   t-waits     the same moving tag, with nobody approving: a waiting patch ends when its tag moves
 #   t-sts       only a StatefulSet with a volume claim template: selected, though not restarted
 #   t-leftover  copa.sh/fail-rollout=true set before the rollout: held, then resumes once it's removed
 set -euo pipefail
@@ -68,7 +69,8 @@ $3
 YAML
 }
 
-for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-crash t-moves t-sts t-leftover; do ns $n; done
+for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-crash t-moves t-waits t-sts t-leftover; do ns $n; done
+$K label namespace t-waits copa.sh/approval- >/dev/null
 crane copy --platform linux/amd64 localhost:5001/library/nginx:1.25.3-alpine localhost:5001/edge/moves:1.0.0 2>/dev/null
 $K -n t-pss create quota compute --hard=requests.cpu=2,limits.memory=2Gi >/dev/null
 $K label namespace t-pss pod-security.kubernetes.io/enforce=restricted >/dev/null
@@ -88,7 +90,9 @@ deploy t-pss 1 "      - name: cache
         securityContext: {runAsUser: 999, runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}"
 deploy t-optout 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
 deploy t-crash 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
-deploy t-moves 1 "      - {name: web, image: 'kind-registry:5000/edge/moves:1.0.0', readinessProbe: $NGINX_PROBE}"
+for n in t-moves t-waits; do
+  deploy $n 1 "      - {name: web, image: 'kind-registry:5000/edge/moves:1.0.0', readinessProbe: $NGINX_PROBE}"
+done
 $K apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
 kind: StatefulSet
@@ -192,6 +196,8 @@ for from in nginx:1.25.4-alpine nginx:1.25.3-alpine; do # away, then back
   wait_for 900 "finished t-moves $n" || true
 done
 result "tag moved away and back" "Succeeded Succeeded Succeeded" "$(phases t-moves)"; describe t-moves
+wait_for 120 "[ \"\$(phases t-waits)\" = 'AwaitingApproval Superseded Superseded' ]" || true
+result "tag moved while waiting for approval" "AwaitingApproval Superseded Superseded" "$(phases t-waits)"; describe t-waits
 digest=$(crane digest --insecure localhost:5001/edge/moves:1.0.0)
 result "swap list follows the tag" "$digest" "$($K -n t-moves get swaplist copa -o jsonpath='{.spec.entries[0].sourceDigest}')"
 

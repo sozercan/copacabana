@@ -360,6 +360,10 @@ func (r *SourceImageReconciler) ensureRollouts(ctx context.Context, si *v1alpha1
 				if ro.Spec.Candidate.Digest != cur.Digest {
 					continue
 				}
+				if ro.Status.Phase == v1alpha1.RolloutSuperseded { // never selected, so it didn't fail here
+					attempts++
+					continue
+				}
 				// One that succeeded runs again only if the reference moved to other content and back. Otherwise
 				// this is an older patch whose successor stopped verifying, and going back would be a downgrade.
 				if ro.Status.Phase != v1alpha1.RolloutSucceeded || e == nil || e.SourceDigest == si.Spec.Digest {
