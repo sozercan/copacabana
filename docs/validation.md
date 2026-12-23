@@ -3,7 +3,7 @@
 Everything here ran on kind (Kubernetes 1.37, three nodes) on a 16-core VM, with the real Copa, rootless BuildKit,
 Trivy 0.76.1, Zot 2.1.23, Argo CD 3.6.0, and Gatekeeper 3.23.1 with Ratify 1.4.8 (Kyverno 1.19.2 before it). Scripts are in `hack/edge/`; the forged-patch tool
 is `hack/forge/`. Earlier rounds (forged patches, rollback on readiness failure, mid-rollout changes, tag drift,
-the missed-swap detector, SwapList abuse) are summarized in the README.
+the missed-swap detector, SwapList abuse) are at the [end](#first-round).
 
 Default deploy for these runs: `REGISTRY=in-cluster`, two controller replicas with leader election.
 
@@ -65,3 +65,62 @@ it. It runs one replica on a ReadWriteOnce volume here.
 - 24-hour soak and daily rescans (time-based logic ran with short settings)
 - Real arm64 nodes, and one platform failing while the other succeeds
 - Flux, Notation with a real CA or Key Vault, CRD version conversion, envtest
+
+## First round
+
+- MutatingAdmissionPolicy swaps containers and init containers by name, annotates the pod, leaves
+  unlabelled pods and non-matching containers alone, and allows pods when the namespace has no SwapList.
+- The SwapList guard rejects writes from anyone but the controller and `copa:platform-admins`, and rejects
+  targets outside `patched/*` that aren't digest-pinned or the recorded fallback.
+- Scan, build (rootless BuildKit in a pod on the tainted builder node), verify and promotion of
+  `nginx:1.25.3-alpine` (74 fixable OS CVEs) in about 25 seconds.
+- Copa kept all 8 source layers and appended 2; the only config changes were the labels Copa sets (`BaseImage`, and `sh.copa.patch.*` in newer versions).
+- Automatic approval in `demo-dev`, `PatchApproval` in `demo-prod`, bounded restarts, runtime `imageID` check,
+  soak, `Succeeded`.
+- Team back-out after success: the first patch rolled back to the pinned source digest, pods replaced and
+  re-checked, `demo-prod` unaffected, and the rolled-back candidate not proposed again.
+- A rescan of a current patch with no new fixes ends `NothingToFix` instead of building a new revision.
+- A floating tag (`1.25-alpine`) on the same digest is listed but never swapped.
+
+### Edge cases
+
+Scripts in `hack/edge/` (start with `setup.sh`) and the forged-patch tool in `hack/forge/` reproduce these.
+
+| Case | Result |
+| --- | --- |
+| Signing key rotated; old `-1` still in `patched/*` | Ignored ("no valid attestation from the trusted key"); `-2` built and rolled out |
+| Forged revisions: replayed genuine attestation on a new index, attacker-signed index | Ignored; `UnverifiedPatch` warning event when they're newer than the trusted revision; no rollout |
+| Genuine index re-tagged as a newer revision | Same digest, so no new rollout |
+| Patch breaks readiness | Deadline exceeded, restored to the pinned source, `RolledBack` |
+| PatchApproval for the wrong digest | Ignored, stays `AwaitingApproval` |
+| Deployments created while awaiting approval, or after the rollout started | Tracked and restarted |
+| Team deploys mid-restart / removes opt-in label / deletes the Deployment | `Superseded` / `OptedOut` (source image) / `Superseded`; rollout still succeeds |
+| Controller killed mid-restart | Resumes and finishes |
+| Recreate strategy, no readiness probe | `Ineligible`, not restarted; new pods still swapped at admission |
+| Init container pinning the source by digest | Separate rollout for the digest reference; init container swapped |
+| Back-out requested from a Deployment the rollout never tracked | Honored; that Deployment's admitted pods are restarted onto the restored image |
+| Two patched images in one Deployment | Restarted by one rollout at a time; each rollout checks only its own containers |
+| Scale up, or to zero, during the soak | Not a failure. Short of replicas for longer than `--rollout-deadline`: rolled back |
+| Controller stops at any point in a restart or recovery | Resumes; no Deployment is restarted twice |
+| Tag moves, then the new content's patch fails / tag moves back | The old content runs again / its patch is rolled out again |
+| Namespace opts out during a rollout | Paused and its restart slots freed. Starts over after opting in again |
+| A policy rejects the candidate at selection | Previous mapping restored after a minute, `RolledBack` |
+| `copa.sh/fail-rollout=true` left over from an earlier back-out | Next rollout is held with a message, and continues once it's removed |
+| Back-out of a tag while a digest reference of the same source keeps its patch | Tag users get the pinned source; digest users keep the patch |
+| Tag moved to a new digest | New SourceImage, build and rollout; old SourceImage `Unused`; pods created in between get the last verified patch of the old digest |
+| Image with no OS packages (`pause`) | `Gap`: "no OS packages detected" |
+| Source without the cluster's platform (arm64-only) | `Gap` |
+| Admission skipped (binding removed) | `MissedSwap` warning event and `copa_missed_swaps_total` |
+| SwapList writes: stray key, alias pointed at another patched digest, `..` in path, fallback not pinned | Denied by the guard policy |
+| Consumer mode | Rolls out existing verified patches; unpatched sources stay `Unpatched` with no PatchBuild |
+
+Bugs this run found and fixed: SourceImages for sources without the cluster's platform failed validation and
+stopped the inventory pass; rollouts only tracked Deployments present at creation; recovery and team back-out
+ignored untracked Deployments; admission reinvocation chained swaps (tag -> pinned source -> another entry's
+patch), defeating recovery; a scan with no OS reported "no fixable vulnerabilities"; forged newer revisions were
+ignored silently; the guard only checked a prefix.
+
+A later round covered the in-cluster registry, Docker Hub names, private registries, Argo CD, isolation,
+multi-revision lifecycles, failure injection, other workload kinds, Copa distros, multi-platform builds, scale,
+Notation with Gatekeeper and Ratify, leader election, uninstall and a consumer cluster. Results and the bugs it found are in
+the sections above.

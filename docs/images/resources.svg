@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 498" role="img" aria-labelledby="t d"><title id="t">The five resources</title><desc id="d">SourceImage and PatchBuild are shared by the cluster and produce a signed patch. In each namespace a PatchRollout, approved by a PatchApproval, updates the SwapList that decides which image pods start with.</desc><style>
+.bg{fill:#faf8f3}.card{fill:#fff;stroke:#ddd7c9}.ink{fill:#1c2830}.mut{fill:#5d6a72}.acc{fill:#0b7a75}.warn{fill:#b4512f}
+.line{stroke:#8b979d;fill:none}.aline{stroke:#0b7a75;fill:none}.wline{stroke:#b4512f;fill:none}.sline{stroke:#ddd7c9;fill:none}
+.tint{fill:#e3f1ee;stroke:#0b7a75}.wtint{fill:#fbeae2;stroke:#d89272}.ah{fill:#8b979d}.aah{fill:#0b7a75}.wah{fill:#b4512f}
+@media(prefers-color-scheme:dark){
+.bg{fill:#12181c}.card{fill:#1a2227;stroke:#303c43}.ink{fill:#e9eef0}.mut{fill:#9dabb3}.acc{fill:#5cd0c4}.warn{fill:#f0a183}
+.line{stroke:#6d7b83}.aline{stroke:#5cd0c4}.wline{stroke:#f0a183}.sline{stroke:#303c43}
+.tint{fill:#12302e;stroke:#5cd0c4}.wtint{fill:#35221b;stroke:#a8694f}.ah{fill:#6d7b83}.aah{fill:#5cd0c4}.wah{fill:#f0a183}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}</style><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0L8 4L0 8z"/></marker><marker id="b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="aah" d="M0 0L8 4L0 8z"/></marker><marker id="w" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="wah" d="M0 0L8 4L0 8z"/></marker></defs><rect x="0" y="0" width="960" height="498" rx="16" class="bg" stroke-width="0"/>
+<text x="32" y="40" class="ink" font-size="17" font-weight="700" text-anchor="start">Building</text>
+<text x="32" y="61" class="mut" font-size="13.5" font-weight="400" text-anchor="start">shared by the whole cluster</text>
+<rect x="32" y="78" width="270" height="96" rx="10" class="card" stroke-width="1.2"/><text x="48" y="108" class="ink m" font-size="15" font-weight="650" text-anchor="start">SourceImage</text><text x="48" y="132" class="mut" font-size="13.5" font-weight="400" text-anchor="start">one exact image in use:</text><text x="48" y="151" class="mut" font-size="13.5" font-weight="400" text-anchor="start">who uses it, what it needs</text>
+<path d="M304 126H343" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="347" y="78" width="270" height="96" rx="10" class="card" stroke-width="1.2"/><text x="363" y="108" class="ink m" font-size="15" font-weight="650" text-anchor="start">PatchBuild</text><text x="363" y="132" class="mut" font-size="13.5" font-weight="400" text-anchor="start">one attempt to patch it:</text><text x="363" y="151" class="mut" font-size="13.5" font-weight="400" text-anchor="start">scan, patch, verify</text>
+<path d="M619 126H658" class="aline" stroke-width="1.8" marker-end="url(#b)"/>
+<rect x="662" y="78" width="266" height="96" rx="10" class="tint" stroke-width="1.2"/><text x="678" y="108" class="acc" font-size="15" font-weight="650" text-anchor="start">signed patch</text><text x="678" y="132" class="mut" font-size="13.5" font-weight="400" text-anchor="start">in the registry, ready for</text><text x="678" y="151" class="mut" font-size="13.5" font-weight="400" text-anchor="start">every namespace that needs it</text>
+<path d="M795 176V206H284V274" class="aline" stroke-width="1.8" marker-end="url(#b)"/>
+<text x="32" y="240" class="ink" font-size="17" font-weight="700" text-anchor="start">Rolling out</text>
+<text x="32" y="261" class="mut" font-size="13.5" font-weight="400" text-anchor="start">one set in each team’s namespace</text>
+<rect x="32" y="278" width="270" height="96" rx="10" class="card" stroke-width="1.2"/><text x="48" y="308" class="ink m" font-size="15" font-weight="650" text-anchor="start">PatchRollout</text><text x="48" y="332" class="mut" font-size="13.5" font-weight="400" text-anchor="start">one patch, one namespace:</text><text x="48" y="351" class="mut" font-size="13.5" font-weight="400" text-anchor="start">progress and health</text>
+<path d="M304 326H343" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="347" y="278" width="270" height="96" rx="10" class="card" stroke-width="1.2"/><text x="363" y="308" class="ink m" font-size="15" font-weight="650" text-anchor="start">SwapList</text><text x="363" y="332" class="mut" font-size="13.5" font-weight="400" text-anchor="start">which image becomes which,</text><text x="363" y="351" class="mut" font-size="13.5" font-weight="400" text-anchor="start">and the way back</text>
+<path d="M619 326H658" class="line" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="662" y="278" width="266" height="96" rx="10" class="card" stroke-width="1.2"/><text x="678" y="308" class="ink" font-size="15" font-weight="650" text-anchor="start">your pods</text><text x="678" y="332" class="mut" font-size="13.5" font-weight="400" text-anchor="start">start with the patch</text>
+<path d="M167 414V378" class="wline" stroke-width="1.8" marker-end="url(#w)"/>
+<rect x="32" y="416" width="270" height="58" rx="10" class="wtint" stroke-width="1.2"/><text x="48" y="442" class="warn m" font-size="15" font-weight="650" text-anchor="start">PatchApproval</text><text x="48" y="462" class="mut" font-size="13.5" font-weight="400" text-anchor="start">the only one people write</text>
+</svg>

@@ -170,14 +170,32 @@ spec:
   candidateDigest: sha256:9b1c...      # must match, or the approval is ignored
 ```
 
-`PatchRollout.status.phase` moves through:
+`PatchRollout.status.phase` moves through these phases:
 
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> AwaitingApproval
+  AwaitingApproval --> Selecting: approved
+  Selecting --> Restarting: SwapList updated,<br/>dry run swapped
+  Restarting --> Soaking: all workloads healthy
+  Soaking --> Succeeded: soak elapsed
+  Restarting --> RollingBack: deadline, crash, wrong image
+  Soaking --> RollingBack: unhealthy
+  Succeeded --> RollingBack: team back-out
+  RollingBack --> RolledBack: previous patch or<br/>pinned source running
+  RollingBack --> RecoveryFailed
+  AwaitingApproval --> RolledBack: cancelled by name
+  RolledBack --> [*]
+  Succeeded --> [*]
 ```
-Pending -> AwaitingApproval -> Selecting -> Restarting -> Soaking -> Succeeded
-                                    \            \           \
-                                     +------------+-----------+--> RollingBack -> RolledBack
-                                                                              \-> RecoveryFailed
-```
+
+A team can back out at any point, including after `Succeeded`, by
+annotating a Deployment with `copa.sh/fail-rollout`: `true`, or the name of one `PatchRollout`. While `true` is there,
+later rollouts for that Deployment's images wait in `AwaitingApproval`. Remove it to let them continue. One `true` backs
+out one patch per image: to also back out the patch it restored, remove the annotation and set it again (up to four
+earlier patches are kept), or name that patch's `PatchRollout`. Naming it always works. Setting `true` again within
+seconds can look like one request.
 
 # Admission
 Assumes Kubernetes 1.36 with MutatingAdmissionPolicy in `admissionregistration.k8s.io/v1`. On 1.34 and 1.35 it's `v1beta1` behind a feature gate. **Verify** what AKS ships.
