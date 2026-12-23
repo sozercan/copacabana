@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -72,21 +73,28 @@ func TestRegistryAccounts(t *testing.T) {
 	i := slices.IndexFunc(objects, func(o *unstructured.Unstructured) bool { return client.Object(o).GetName() == "zot-config" })
 	raw, _, _ := unstructured.NestedString(objects[i].Object, "data", "config.json")
 	var config struct {
-		HTTP struct {
-			AccessControl struct {
-				Repositories map[string]struct {
-					Policies []struct {
-						Users, Actions []string
-					}
-					DefaultPolicy, AnonymousPolicy []string
-				}
-			}
-		}
+		HTTP struct{ AccessControl json.RawMessage }
 	}
 	if err := json.Unmarshal([]byte(raw), &config); err != nil {
 		t.Fatal(err)
 	}
-	repositories := config.HTTP.AccessControl.Repositories
+	type policy struct{ Users, Actions []string }
+	var access struct {
+		Repositories map[string]struct {
+			Policies                       []policy
+			DefaultPolicy, AnonymousPolicy []string
+		}
+		AdminPolicy policy
+	}
+	decoder := json.NewDecoder(bytes.NewReader(config.HTTP.AccessControl))
+	decoder.DisallowUnknownFields() // Zot has other ways to give access, such as groups, which this doesn't check
+	if err := decoder.Decode(&access); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(access.AdminPolicy.Users, []string{"admin"}) {
+		t.Errorf("%v may %v everything", access.AdminPolicy.Users, access.AdminPolicy.Actions)
+	}
+	repositories := access.Repositories
 	if len(repositories) != 2 {
 		t.Errorf("%d repository rules, want staging and patched", len(repositories))
 	}
