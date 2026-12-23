@@ -70,3 +70,7 @@ deploy: ## Install CRDs, admission policies and the controller into the kind clu
 .PHONY: demo
 demo:
 	./hack/demo.sh
+
+.PHONY: e2e
+e2e: ## Check patching, approval and back-out on a fresh `make kind deploy demo`.
+	KCTX=$(KCTX) ./hack/e2e.sh
