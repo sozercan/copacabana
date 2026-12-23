@@ -2,15 +2,22 @@
 
 What to run before deciding how patches reach teams, and what a first run on kind showed.
 
-## Decision so far
+## Open question
 
-Patches reach teams through auto-merged PRs first: the cluster finds, builds, verifies and signs patches, and a bot puts
-the patched digest in each team's deployment config. Git then shows what runs, and the deploy tools teams already have
-do the rollout and the rollback. Swapping images at admission stays experimental. It's worth the extra machinery only if
-the pilot shows that PRs are too slow.
+A finished patch can reach pods in two ways. Neither is chosen yet, and the pilot should help decide.
 
-The PR automation isn't built. It depends on where teams keep their deployment config and which bot they use, and these
-need an answer first:
+| | Swap at admission | Auto-merged PR |
+| --- | --- | --- |
+| How | Kubernetes changes the image as each pod starts, and the controller restarts Deployments | A bot changes the image in the team's deployment config, and the PR merges itself when checks pass |
+| Git shows | The original image | The patched image |
+| Rollout and rollback | The controller | The team's deploy tools |
+| Speed | Minutes after approval | As long as checks, merge and deploy take |
+| State | Built, prototype | Not built |
+
+PRs would be the simpler system to run. Swaps are worth their extra machinery if PRs turn out too slow, or if teams
+don't want PRs for this.
+
+The PR way depends on where teams keep their deployment config and which bot they use, and these need an answer first:
 
 - **The original image must stay recorded.** Once a PR puts `patched/...@sha256:...` in the config, the controller sees
   that as the source and loses the image it was built from. Git needs both: the version the team chose, and the patched
@@ -57,7 +64,7 @@ only hint at that. Trying it on one application, with a second patch, a version 
 
 Report images as patched or not, rather than by number of findings. Counts are dominated by packages that don't run.
 
-Use admission swaps only if the time left with auto-merged PRs is still longer than your patching deadline, and the
+Admission swaps fit if the time left with auto-merged PRs is still longer than your patching deadline, and the
 platform may choose an image that Git doesn't show.
 
 ## First run, December 2026

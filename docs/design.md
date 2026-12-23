@@ -45,7 +45,7 @@ Running builders in production clusters. See "Where builds run".
 Updating Git to show the patched image. Git keeps the team's original image, and admission records the swap on each pod.
 
 # Recommendation
-**Update, December 2026:** start with auto-merged PRs, the fallback described at the end of this section. Admission swaps stay experimental until a pilot shows that PRs are too slow. See [pilot.md](pilot.md).
+**Update, December 2026:** it's open whether patches should be delivered by admission swaps, as recommended below, or by auto-merged PRs, the fallback at the end of this section. See [pilot.md](pilot.md#open-question).
 
 Move the whole loop into Kubernetes. A controller finds the source images opted-in Deployments use. Short-lived Jobs scan each source and patch it with Copa in an isolated builder node pool. A separate verify step re-scans the result, checks it was built correctly from the source, signs it, and promotes it to the repository that clusters run from. The controller then rolls out approved patches the way the earlier design described: admission swaps the image when a pod is created, and the controller restarts workloads, watches health and rolls back failures.
 

@@ -11,8 +11,8 @@ has to rebuild anything.
 
 > [!NOTE]
 > **This is a prototype.** It runs end to end on kind and isn't hardened. Read the [limits](docs/limits.md) before you
-> build on it. The plan is to deliver patches through [auto-merged pull requests first](docs/pilot.md#decision-so-far);
-> the image swap shown here stays experimental.
+> build on it. Whether patches should reach pods through the image swap shown here or through pull requests is
+> [still open](docs/pilot.md#open-question).
 
 ## How it works
 
