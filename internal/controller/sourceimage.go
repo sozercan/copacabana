@@ -340,6 +340,9 @@ func (r *SourceImageReconciler) ensureRollouts(ctx context.Context, si *v1alpha1
 			if e != nil && e.Selected != nil && e.Selected.Digest == cur.Digest {
 				continue
 			}
+			if e != nil && e.SourceDigest == si.Spec.Digest && olderThan(*cur, e.Selected) {
+				continue // the selected patch is gone or no longer verifies; going back would undo its fixes
+			}
 			var ros v1alpha1.PatchRolloutList
 			if err := r.List(ctx, &ros, client.InNamespace(ns), client.MatchingLabels{LabelSource: imageref.ObjectName(ref)}); err != nil {
 				return err
@@ -393,6 +396,12 @@ func (r *SourceImageReconciler) ensureRollouts(ctx context.Context, si *v1alpha1
 		}
 	}
 	return nil
+}
+
+// olderThan reports whether a is an earlier revision of b, under the same name.
+func olderThan(a v1alpha1.PatchRef, b *v1alpha1.PatchRef) bool {
+	base := func(p v1alpha1.PatchRef) string { return strings.TrimSuffix(p.Tag, fmt.Sprintf("-%d", p.Revision)) }
+	return b != nil && base(a) == base(*b) && a.Revision < b.Revision
 }
 
 func platformNames(ps []v1alpha1.PlatformDigest) []string {

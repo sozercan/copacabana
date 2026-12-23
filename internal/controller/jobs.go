@@ -90,7 +90,7 @@ func (r *PatchBuildReconciler) baseJob(pb *v1alpha1.PatchBuild, name, namespace,
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            ptr.To[int32](0),
 			ActiveDeadlineSeconds:   ptr.To(int64(r.Config.BuildTimeout.Seconds())),
-			TTLSecondsAfterFinished: ptr.To[int32](3600),
+			TTLSecondsAfterFinished: ptr.To[int32](24 * 3600), // its result must outlive a controller outage
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1alpha1.LabelPatchBuild: pb.Name, "copa.sh/stage": stage}},
 				Spec: corev1.PodSpec{

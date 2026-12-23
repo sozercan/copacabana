@@ -39,7 +39,9 @@ flowchart TB
 A `PatchRollout` moves through these phases. A team can back out at any point, including after `Succeeded`, by
 annotating a Deployment with `copa.sh/fail-rollout`: `true`, or the name of one `PatchRollout`. While `true` is there,
 later rollouts for that Deployment's images wait in `AwaitingApproval`. Remove it to let them continue. One `true` backs
-out one patch per image: to also back out the patch it restored, remove the annotation and set it again (up to four earlier patches are kept).
+out one patch per image: to also back out the patch it restored, remove the annotation and set it again (up to four
+earlier patches are kept), or name that patch's `PatchRollout`. Naming it always works. Setting `true` again within
+seconds can look like one request.
 
 ```mermaid
 stateDiagram-v2
@@ -212,5 +214,10 @@ Unit tests: `make test`.
   approval in production until there's a signal for that.
 - **Switching to report-only** stops builds and rollouts. Patches that were already approved stay applied, and
   `copa.sh/fail-rollout` does nothing in this mode. To go back to source images, use `hack/uninstall.sh`.
+- **Adding a platform** to `PLATFORMS` rebuilds patches, but namespaces keep the patch they have until the new one rolls
+  out. Its index has no image for the new platform, so pods can't start on such nodes until then.
+- **A failed build** leaves the Jobs of its other platforms running until they finish or reach their deadline. They
+  can't publish anything.
+- **Missed-swap warnings** can be false right after a controller restart, for pods created before a patch was selected.
 - **Rescans** compare the number of fixable findings. A new fix that appears just as another finding goes away isn't
   noticed until the count changes; `copa.sh/rebuild=force` builds anyway.

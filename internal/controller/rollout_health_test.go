@@ -788,3 +788,40 @@ func TestProbePodOfStatefulSet(t *testing.T) {
 		t.Errorf("volumes = %+v, devices = %+v", v, pod.Spec.Containers[0].VolumeDevices)
 	}
 }
+
+// A pod that goes away takes its restarts with it. That must not hide the next restart of another pod.
+func TestNewRestarts(t *testing.T) {
+	w := &v1alpha1.RolloutWorkload{}
+	for i, tc := range []struct {
+		count int32
+		want  bool
+	}{{2, false}, {1, false}, {2, true}} {
+		if got := newRestarts(w, tc.count); got != tc.want {
+			t.Errorf("check %d with %d restarts: %v, want %v", i, tc.count, got, tc.want)
+		}
+	}
+}
+
+// Becoming ready shortly before the deadline leaves time for the healthy period.
+func TestDeadlineIsForBecomingReady(t *testing.T) {
+	ctx := context.Background()
+	for ready, want := range map[bool]string{true: "", false: "deadline exceeded"} {
+		r, ro := soaking(t, 2, 2, 0)
+		r.Config.HealthyFor = time.Hour
+		w := &ro.Status.Workloads[0]
+		w.Phase, w.RestartedAt = v1alpha1.WorkloadRestarting, restartT // long ago
+		d := getWeb(t, r, "web")
+		d.Spec.Template.Annotations = map[string]string{v1alpha1.AnnotationRestartedAt: restartT}
+		d.Status.UpdatedReplicas, d.Status.Replicas = 2, 2
+		if err := r.Update(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+		if ready {
+			w.ReadySince = ptr.To(metav1.Now())
+		}
+		_, failed, err := r.progress(ctx, ro, target{ref: wantRef, digests: []string{candidateDigest}})
+		if err != nil || want == "" && failed != "" || !strings.Contains(failed, want) {
+			t.Errorf("ready %v: %q, %v", ready, failed, err)
+		}
+	}
+}

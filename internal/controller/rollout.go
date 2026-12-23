@@ -1013,7 +1013,8 @@ func (r *RolloutReconciler) progress(ctx context.Context, ro *v1alpha1.PatchRoll
 		}
 		done = false
 		started, _ := time.Parse(time.RFC3339, w.RestartedAt)
-		expired := time.Since(started) > r.Config.RolloutDeadline
+		// The deadline is for becoming ready. A workload that is ready gets to finish its healthy period.
+		expired := w.ReadySince == nil && time.Since(started) > r.Config.RolloutDeadline
 		if !expired && !restartedSince(d.Spec.Template.Annotations, w.RestartedAt) {
 			if ro.Status.Phase != v1alpha1.RolloutRollingBack && r.markIneligible(&d, w, ro.Spec.Source) {
 				continue
@@ -1052,10 +1053,7 @@ func (r *RolloutReconciler) progress(ctx context.Context, ro *v1alpha1.PatchRoll
 			w.Phase, w.Message = v1alpha1.WorkloadFailed, problem
 			return false, w.Name + ": " + problem, nil
 		}
-		if w.RestartBaseline == nil {
-			w.RestartBaseline = ptr.To(restarts)
-		}
-		if restarts > *w.RestartBaseline {
+		if newRestarts(w, restarts) {
 			w.Phase, w.Message = v1alpha1.WorkloadFailed, "containers restarted after the patch"
 			return false, w.Name + ": containers restarted after the patch", nil
 		}
@@ -1239,6 +1237,16 @@ func sameImage(a, b string) bool {
 	return a == b || err == nil && isSource(a, p.Canonical())
 }
 
+// newRestarts reports whether containers restarted since the last check. The count goes down when pods go away, and
+// the baseline follows it, so that the next restart of a remaining pod still shows.
+func newRestarts(w *v1alpha1.RolloutWorkload, restarts int32) bool {
+	if w.RestartBaseline != nil && restarts > *w.RestartBaseline {
+		return true
+	}
+	w.RestartBaseline = ptr.To(restarts)
+	return false
+}
+
 // restartedSince reports whether a pod or pod template has the restart at restartedAt or a later one. Another rollout
 // can restart the same Deployment while this one soaks, and admission gives those pods this rollout's image too.
 func restartedSince(annotations map[string]string, restartedAt string) bool {
@@ -1283,7 +1291,7 @@ func (r *RolloutReconciler) soakCheck(ctx context.Context, ro *v1alpha1.PatchRol
 		if problem != "" {
 			return w.Name + ": " + problem, nil
 		}
-		if w.RestartBaseline != nil && restarts > *w.RestartBaseline {
+		if newRestarts(w, restarts) {
 			return w.Name + ": containers restarted after the patch", nil
 		}
 		desired := ptr.Deref(d.Spec.Replicas, 1)

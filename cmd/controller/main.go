@@ -65,7 +65,14 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	log := ctrl.Log.WithName("setup")
 
-	cfg.Platforms = splitList(platforms)
+	for _, s := range splitList(platforms) {
+		p, err := registry.ParsePlatform(s)
+		if err != nil {
+			log.Error(err, "invalid --platforms")
+			os.Exit(2)
+		}
+		cfg.Platforms = append(cfg.Platforms, registry.PlatformString(p)) // linux/arm64/v8 is linux/arm64
+	}
 	cfg.InsecureRegistries = splitList(insecure)
 	if err := validate(&cfg); err != nil {
 		log.Error(err, "invalid configuration")

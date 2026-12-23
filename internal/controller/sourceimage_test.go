@@ -46,3 +46,19 @@ func TestEnsureRolloutsWhenTagReturns(t *testing.T) {
 		}
 	}
 }
+
+func TestOlderThan(t *testing.T) {
+	ref := func(tag string, rev int) v1alpha1.PatchRef { return v1alpha1.PatchRef{Tag: tag, Revision: rev} }
+	selected := ref("1.25.3-alpine-2", 2)
+	for _, tc := range []struct {
+		cur  v1alpha1.PatchRef
+		want bool
+	}{{ref("1.25.3-alpine-1", 1), true}, {ref("1.25.3-alpine-3", 3), false}, {ref("sha256-abc-1", 1), false}} {
+		if got := olderThan(tc.cur, &selected); got != tc.want {
+			t.Errorf("%s vs %s: %v", tc.cur.Tag, selected.Tag, got)
+		}
+	}
+	if olderThan(selected, nil) {
+		t.Error("nothing selected")
+	}
+}

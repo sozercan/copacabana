@@ -37,9 +37,22 @@ spec:
       variables.entries.all(e,
         e.sourceDigest.matches('^sha256:[a-f0-9]{64}$') &&
         e.fallback.endsWith('@' + e.sourceDigest) &&
+        (e.source.startsWith(e.fallback.replace('@' + e.sourceDigest, ':')) || e.source.startsWith(e.fallback.replace('@' + e.sourceDigest, '@'))) &&
         (!has(e.selected) || e.selected.ref.matches(variables.patchedRef)) &&
         (!has(e.previous) || e.previous.ref.matches(variables.patchedRef)))
-    message: "selected and previous patches must be digest-pinned images under the patched prefix, and the fallback must pin the source digest"
+    message: "selected and previous patches must be digest-pinned images under the patched prefix, and the fallback must pin the source's own repository to the source digest"
+  # Every alias must be a way to write its entry's source, or an entry could send nginx to another repository. A
+  # tag before a digest is dropped, and Docker Hub names may leave out the registry and "library/".
+  - expression: >-
+      variables.entries.all(e, e.?aliases.orValue([]).all(a,
+        [a.contains('@') && a.substring(0, a.indexOf('@')).lastIndexOf(':') > a.substring(0, a.indexOf('@')).lastIndexOf('/')
+          ? a.substring(0, a.substring(0, a.indexOf('@')).lastIndexOf(':')) + a.substring(a.indexOf('@')) : a].all(r,
+          e.source == r ||
+          e.source == 'index.docker.io/' + r ||
+          e.source == 'index.docker.io/library/' + r ||
+          r.startsWith('docker.io/') && (e.source == 'index.' + r || e.source == 'index.docker.io/library/' + r.substring(10)) ||
+          r.startsWith('index.docker.io/') && e.source == 'index.docker.io/library/' + r.substring(16))))
+    message: "every alias must name its entry's source"
   # Every key is some entry's alias, and every alias maps to its entry's target. (A nested images-by-entries
   # check exceeds the CEL cost budget at ~150 entries; this one handles 500, past the point where the object-size
   # limit is reached first.)
