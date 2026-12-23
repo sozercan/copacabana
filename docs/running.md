@@ -10,6 +10,7 @@ make kind      # kind cluster (Kubernetes 1.37) and a local registry: kind-regis
 make deploy    # build and push images, generate keys, install everything
 make demo      # demo-dev (automatic approval) and demo-prod (needs a person), both running nginx:1.25.3-alpine
 make test      # unit tests
+make e2e       # after make demo: checks patching, approval and back-out; CI runs this on every PR
 ```
 
 Demo timings are short (`--healthy-for=30s --soak=2m`); see `config/manager/controller.yaml`.
@@ -52,3 +53,12 @@ Environment variables for `make deploy`:
 | `EXTRA_INSECURE` | | More plain-HTTP source registries |
 | `NOTATION` | `false` | Also sign patched images with Notation (test certificate) for an image integrity policy; see `hack/edge/gatekeeper-policy.sh` |
 | `IMAGE_REGISTRY`, `IN_CLUSTER_REGISTRY`, `TAG` | `localhost:5001`, `kind-registry:5000`, `dev` | Where the controller and worker images are pushed, the same registry as nodes reach it, and their tag |
+
+## Releases
+
+Pushing a `v*` tag runs CI, pushes both images (linux/amd64) to `ghcr.io/sozercan/copacabana/copa/` and creates a GitHub
+release. A tag with a `-`, such as `v0.1.0-rc.1`, becomes a prerelease. To install released images instead of building:
+
+```sh
+SKIP_IMAGES=1 TAG=v0.1.0 IMAGE_REGISTRY=ghcr.io/sozercan/copacabana IN_CLUSTER_REGISTRY=ghcr.io/sozercan/copacabana make deploy
+```

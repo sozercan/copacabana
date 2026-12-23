@@ -109,7 +109,7 @@ internal/attest/       in-toto statement, DSSE ed25519 sign/verify
 internal/registry/     go-containerregistry helpers: resolve, tags, artifacts with subjects, referrers
 internal/imageref/     normalization, aliases, floating-tag detection
 config/                CRDs, RBAC, admission policies, builder namespace, in-cluster registry, controller
-hack/                  kind-up.sh, deploy.sh, demo.sh, uninstall.sh, kubectl-copa plugin; edge/ scenarios;
+hack/                  kind-up.sh, deploy.sh, demo.sh, e2e.sh, uninstall.sh, kubectl-copa plugin; edge/ scenarios;
                        forge/ forged patches
 ```
 
