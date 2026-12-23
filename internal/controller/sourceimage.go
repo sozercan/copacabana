@@ -144,6 +144,13 @@ func (r *SourceImageReconciler) Reconcile(ctx context.Context, req reconcile.Req
 		}
 	}
 
+	// There won't be a patch for a source with nothing to fix, so nothing would replace one of older content.
+	if r.Config.Mode != ModeReportOnly && ref == nil && !building && si.Status.Gap == "" && si.Status.Fixable != nil && *si.Status.Fixable == 0 {
+		if err := r.releaseMoved(ctx, &si); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	switch {
 	case si.Status.Gap != "":
 		cond.Reason, cond.Message = "Gap", si.Status.Gap
@@ -400,6 +407,40 @@ func (r *SourceImageReconciler) ensureRollouts(ctx context.Context, si *v1alpha1
 			}
 			r.Recorder.Eventf(si, nil, corev1.EventTypeNormal, "RolloutCreated", "Candidate", "%s/%s for %s", ns, ro.Name, cur.Tag)
 		}
+	}
+	return nil
+}
+
+// releaseMoved removes SwapList entries that still map this source's references to a patch of what they pointed to
+// before. New pods then get the image the reference names now, as they would without copa. Nothing is restarted.
+func (r *SourceImageReconciler) releaseMoved(ctx context.Context, si *v1alpha1.SourceImage) error {
+	done := map[string]bool{}
+	for _, w := range si.Status.UsedBy {
+		if done[w.Namespace] {
+			continue
+		}
+		done[w.Namespace] = true
+		var sw v1alpha1.SwapList
+		if err := r.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: v1alpha1.SwapListName}, &sw); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		kept := slices.DeleteFunc(slices.Clone(sw.Spec.Entries), func(e v1alpha1.SwapEntry) bool {
+			// A rollout that is changing the entry finishes first.
+			return e.Rollout == "" && e.SourceDigest != si.Spec.Digest && slices.Contains(si.Status.References, e.Source)
+		})
+		if len(kept) == len(sw.Spec.Entries) {
+			continue
+		}
+		sw.Spec.Entries = kept
+		sw.RebuildImages()
+		if err := r.Update(ctx, &sw); err != nil {
+			return err
+		}
+		r.Recorder.Eventf(si, nil, corev1.EventTypeNormal, "MappingReleased", "Release",
+			"%s: the reference moved to %s, which has nothing to fix; new pods run it as is", w.Namespace, si.Spec.Digest)
 	}
 	return nil
 }

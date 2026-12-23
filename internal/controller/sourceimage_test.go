@@ -85,3 +85,32 @@ func TestRebuildKeepsUnsavedStatus(t *testing.T) {
 		t.Fatalf("saved annotations %v, %v", saved.Annotations, err)
 	}
 }
+
+// A reference that moved to content with nothing to fix isn't kept on a patch of its old content.
+func TestReleaseMoved(t *testing.T) {
+	ctx := context.Background()
+	other := "index.docker.io/library/redis:7.2.3"
+	for name, tc := range map[string]struct {
+		digest, rollout string
+		want            int
+	}{"moved": {otherDigest, "", 1}, "same content": {catalogSourceDigest, "", 2}, "being changed": {otherDigest, "ro", 2}} {
+		sw := swapList(
+			v1alpha1.SwapEntry{Source: src, Aliases: []string{"nginx:1.25.3"}, SourceDigest: tc.digest, Rollout: tc.rollout, Selected: &v1alpha1.PatchRef{Ref: wantRef}},
+			v1alpha1.SwapEntry{Source: other, Aliases: []string{"redis:7.2.3"}, SourceDigest: otherDigest, Selected: &v1alpha1.PatchRef{Ref: otherRef}})
+		sw.RebuildImages()
+		r := &SourceImageReconciler{Client: newRolloutReconciler(t, sw).Client, Config: &Config{}, Recorder: events.NewFakeRecorder(10)}
+		si := &v1alpha1.SourceImage{Spec: v1alpha1.SourceImageSpec{Digest: catalogSourceDigest}}
+		si.Status.References = []string{src}
+		si.Status.UsedBy = []v1alpha1.WorkloadRef{{Namespace: "team"}, {Namespace: "team"}, {Namespace: "no-swaplist"}}
+		if err := r.releaseMoved(ctx, si); err != nil {
+			t.Fatal(err)
+		}
+		var got v1alpha1.SwapList
+		if err := r.Get(ctx, client.ObjectKeyFromObject(sw), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Spec.Entries) != tc.want || len(got.Spec.Images) != tc.want || got.Spec.Images["redis:7.2.3"] != otherRef {
+			t.Errorf("%s: entries %d, images %v", name, len(got.Spec.Entries), got.Spec.Images)
+		}
+	}
+}

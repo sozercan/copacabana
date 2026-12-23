@@ -13,6 +13,7 @@
 #   t-crash     every controller replica is killed during the restart and again during a back-out
 #   t-moves     the tag moves to other content and back: patched each time
 #   t-waits     the same moving tag, with nobody approving: a waiting patch ends when its tag moves
+#   t-clean     a patched tag moves to an image with nothing to fix: new pods get that image
 #   t-sts       only a StatefulSet with a volume claim template: selected, though not restarted
 #   t-leftover  copa.sh/fail-rollout=true set before the rollout: held, then resumes once it's removed
 set -euo pipefail
@@ -69,7 +70,8 @@ $3
 YAML
 }
 
-for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-crash t-moves t-waits t-sts t-leftover; do ns $n; done
+for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-crash t-moves t-waits t-clean t-sts t-leftover; do ns $n; done
+crane copy --platform linux/amd64 localhost:5001/library/redis:7.2.3-alpine localhost:5001/edge/clean:1.0.0 2>/dev/null
 $K label namespace t-waits copa.sh/approval- >/dev/null
 crane copy --platform linux/amd64 localhost:5001/library/nginx:1.25.3-alpine localhost:5001/edge/moves:1.0.0 2>/dev/null
 $K -n t-pss create quota compute --hard=requests.cpu=2,limits.memory=2Gi >/dev/null
@@ -90,6 +92,7 @@ deploy t-pss 1 "      - name: cache
         securityContext: {runAsUser: 999, runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}"
 deploy t-optout 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
 deploy t-crash 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
+deploy t-clean 1 "      - {name: cache, image: 'kind-registry:5000/edge/clean:1.0.0', readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 3}}"
 for n in t-moves t-waits; do
   deploy $n 1 "      - {name: web, image: 'kind-registry:5000/edge/moves:1.0.0', readinessProbe: $NGINX_PROBE}"
 done
@@ -187,6 +190,11 @@ wait_for 60 "phases t-crash | grep -q RollingBack" || true
 kill_controller
 wait_for 400 "phases t-crash | grep -qE 'RolledBack|RecoveryFailed'" || true
 result "controller killed mid-recovery" "RolledBack, 3 revisions" "$(phases t-crash), $(revisions t-crash) revisions"; describe t-crash
+
+wait_for 600 "finished t-clean 1" || true
+crane copy --platform linux/amd64 cgr.dev/chainguard/redis:latest localhost:5001/edge/clean:1.0.0 2>/dev/null
+wait_for 600 "[ -z \"\$($K -n t-clean get swaplist copa -o jsonpath='{.spec.images}')\" ]" || true
+result "tag moved to an image with nothing to fix" kind-registry:5000/edge/clean:1.0.0 "$($K -n t-clean run probe --image=kind-registry:5000/edge/clean:1.0.0 --labels=copa.sh/rollout=enabled --dry-run=server -o jsonpath='{.spec.containers[0].image}')"
 
 wait_for 600 "finished t-moves 1" || true
 n=1

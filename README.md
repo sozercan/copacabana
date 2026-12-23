@@ -221,5 +221,9 @@ Unit tests: `make test`.
 - **A failed build** leaves the Jobs of its other platforms running until they finish or reach their deadline. They
   can't publish anything.
 - **Missed-swap warnings** can be false right after a controller restart, for pods created before a patch was selected.
+- **A tag that moves to content with nothing to fix** gets its new content in builder mode: the old patch is no longer
+  applied to new pods. A consumer cluster doesn't scan, so it keeps the old patch until a patch of the new content exists.
+- **A policy webhook that is down** while a patch is being selected delays the decision to go back until it answers
+  again. Pods can't be created in that time either, if the webhook fails closed.
 - **Rescans** compare the number of fixable findings. A new fix that appears just as another finding goes away isn't
   noticed until the count changes; `copa.sh/rebuild=force` builds anyway.

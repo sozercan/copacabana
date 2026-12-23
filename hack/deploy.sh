@@ -87,6 +87,10 @@ render() {
 
 $K apply -f config/crd
 $K apply -f config/manager/namespaces.yaml
+if [ "$MODE" = consumer ]; then   # after a switch from builder mode: stop signing, and remove the key
+  $K -n copa-verifier delete jobs -l copa.sh/stage=verify --ignore-not-found
+  $K -n copa-verifier delete secret copa-signing-key --ignore-not-found
+fi
 if [ "$MODE" != consumer ]; then   # consumers never sign, so they don't get the key
   notation_files=()
   if [ "${NOTATION:-false}" = true ]; then
