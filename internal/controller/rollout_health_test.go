@@ -336,6 +336,31 @@ func TestSelectWaitsForSharedDeployment(t *testing.T) {
 	}
 }
 
+// A rollout that just started to recover blocks others, even if the cache still says it's soaking.
+func TestSelectSeesRecoveryTheCacheDoesnt(t *testing.T) {
+	other := rollout()
+	other.Name, other.Status.Phase = "other", v1alpha1.RolloutRollingBack
+	other.Status.Workloads = []v1alpha1.RolloutWorkload{{UID: "u1", Phase: v1alpha1.WorkloadPending}}
+	r := newController(t, other, swapList(v1alpha1.SwapEntry{Source: "index.docker.io/library/redis:7.2.3", Rollout: "other"}))
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+			err := c.List(ctx, l, opts...)
+			if ros, ok := l.(*v1alpha1.PatchRolloutList); ok {
+				for i := range ros.Items {
+					ros.Items[i].Status.Phase = v1alpha1.RolloutSoaking
+				}
+			}
+			return err
+		},
+	})
+	ro := rollout()
+	ro.Status.Phase = v1alpha1.RolloutSelecting
+	ro.Status.Workloads = []v1alpha1.RolloutWorkload{{UID: "u1", Phase: v1alpha1.WorkloadPending}}
+	if err := step(r, ro); err != nil || !strings.Contains(ro.Status.Message, "waiting for rollout other") || selected(t, r, ro) {
+		t.Fatalf("%s (%s), %v", ro.Status.Phase, ro.Status.Message, err)
+	}
+}
+
 // selected reports whether a rollout's candidate is the selected patch.
 func selected(t *testing.T, c *Controller, ro *v1alpha1.PatchRollout) bool {
 	t.Helper()

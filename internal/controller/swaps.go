@@ -15,14 +15,21 @@ import (
 // entry returns the SwapList entry for the rollout's source, or nil.
 func (r *rolloutPass) entry() *v1alpha1.SwapEntry { return r.swaps.Entry(r.source) }
 
-// active returns another rollout that hasn't reached a final phase, or nil.
-func (r *rolloutPass) active(name string) *v1alpha1.PatchRollout {
-	for i := range r.others {
-		if o := &r.others[i]; o.Name == name && !o.Status.Phase.Terminal() {
-			return o
-		}
+// active returns the other rollout that owns a SwapList entry, or nil if it has reached a final phase. A rollout saves
+// that it's recovering before it changes the SwapList. So this has to read it after the SwapList was read, and from the
+// API server: an older copy can say it's still soaking.
+func (r *rolloutPass) active(owner string) *v1alpha1.PatchRollout {
+	if owner == "" || owner == r.ro.Name {
+		return nil
 	}
-	return nil
+	var o v1alpha1.PatchRollout
+	r.do(func() error {
+		return client.IgnoreNotFound(r.live.Get(r.ctx, client.ObjectKey{Namespace: r.ro.Namespace, Name: owner}, &o))
+	})
+	if o.Name == "" || o.Status.Phase.Terminal() {
+		return nil
+	}
+	return &o
 }
 
 // blockedBy returns a rollout that is restarting or recovering a Deployment this rollout would also restart. If both

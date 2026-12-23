@@ -114,17 +114,16 @@ func (p *pass) advanceRollout(ro *v1alpha1.PatchRollout) time.Duration {
 }
 
 func (p *pass) lookAt(ro *v1alpha1.PatchRollout) *rolloutPass {
-	r := &rolloutPass{
-		pass: p, ro: ro, status: &ro.Status, source: ro.Spec.Source, candidate: ro.Spec.Candidate,
-		workloads:   p.optedInWorkloads(ro.Namespace),
-		deployments: list[appsv1.DeploymentList](p, p.Client, client.InNamespace(ro.Namespace)).Items,
-		others:      list[v1alpha1.PatchRolloutList](p, p.Client, client.InNamespace(ro.Namespace)).Items,
-		sources:     list[v1alpha1.SourceImageList](p, p.Client).Items,
-	}
-	r.others = slices.DeleteFunc(r.others, func(o v1alpha1.PatchRollout) bool { return o.Name == ro.Name })
-	p.get(&r.namespace, "", ro.Namespace)
+	r := &rolloutPass{pass: p, ro: ro, status: &ro.Status, source: ro.Spec.Source, candidate: ro.Spec.Candidate}
+	// The SwapList comes first: rollouts save what they're doing before they change it.
 	p.get(&r.swaps, ro.Namespace, v1alpha1.SwapListName)
 	r.swaps.Namespace, r.swaps.Name = ro.Namespace, v1alpha1.SwapListName
+	r.others = slices.DeleteFunc(list[v1alpha1.PatchRolloutList](p, p.Client, client.InNamespace(ro.Namespace)).Items,
+		func(o v1alpha1.PatchRollout) bool { return o.Name == ro.Name })
+	p.get(&r.namespace, "", ro.Namespace)
+	r.workloads = p.optedInWorkloads(ro.Namespace)
+	r.deployments = list[appsv1.DeploymentList](p, p.Client, client.InNamespace(ro.Namespace)).Items
+	r.sources = list[v1alpha1.SourceImageList](p, p.Client).Items
 	return r
 }
 
