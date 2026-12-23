@@ -24,19 +24,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Generated code and CRDs are up to date
-        run: |
-          go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
-          make generate CONTROLLER_GEN="$(go env GOPATH)/bin/controller-gen"
-          git diff --exit-code
-      - name: Lint and format
+      - name: Generate, lint, build and test
         run: |
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
-          PATH="$(go env GOPATH)/bin:$PATH" make lint
-      - run: go build ./...
-      - run: go test -race ./...
-      - name: Shell scripts
-        run: git ls-files -z '*.sh' hack/kubectl-copa | grep -zv demo-magic.sh | xargs -0 shellcheck -S error
+          PATH="$(go env GOPATH)/bin:$PATH" make check
+      - name: Generated code and CRDs are up to date
+        run: git diff --exit-code
 
   # Builds both images, installs everything on kind, and patches a real image.
   e2e:

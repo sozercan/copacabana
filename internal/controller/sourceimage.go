@@ -123,7 +123,7 @@ func (p *pass) buildsOf(from client.Reader, source string) []v1alpha1.PatchBuild
 // schedule starts a PatchBuild when one is due and there's room for it. It returns whether one is in progress.
 // verified is the current patch if it verified on this pass, and is the baseline a rescan compares against.
 func (p *pass) schedule(si *v1alpha1.SourceImage, verified *v1alpha1.PatchRef) bool {
-	reason := ""
+	var reason v1alpha1.BuildReason
 	for _, from := range []client.Reader{p.Client, p.live} {
 		mine := p.buildsOf(from, si.Name)
 		if len(mine) > 0 && !mine[0].Status.Phase.Terminal() {
@@ -138,7 +138,7 @@ func (p *pass) schedule(si *v1alpha1.SourceImage, verified *v1alpha1.PatchRef) b
 			return false
 		}
 	}
-	if reason == "Forced" {
+	if reason == v1alpha1.ReasonForced {
 		verified = nil
 	}
 	pb := &v1alpha1.PatchBuild{
@@ -162,17 +162,16 @@ func (p *pass) schedule(si *v1alpha1.SourceImage, verified *v1alpha1.PatchRef) b
 
 // buildDue returns why a source needs a build now, or "". It also records what its last build found, which must be
 // finished. builds are newest first.
-func (p *pass) buildDue(si *v1alpha1.SourceImage, builds []v1alpha1.PatchBuild, verified *v1alpha1.PatchRef) string {
-	reason := ""
+func (p *pass) buildDue(si *v1alpha1.SourceImage, builds []v1alpha1.PatchBuild, verified *v1alpha1.PatchRef) (reason v1alpha1.BuildReason) {
 	switch si.Annotations[annotationRebuild] {
 	case "":
 	case "force":
-		reason = "Forced"
+		reason = v1alpha1.ReasonForced
 	default:
-		reason = "Manual"
+		reason = v1alpha1.ReasonManual
 	}
 	if len(builds) == 0 {
-		return cmp.Or(reason, "NewSource")
+		return cmp.Or(reason, v1alpha1.ReasonNewSource)
 	}
 	last := &builds[0]
 	wait := retryAfter(builds, p.config.RescanInterval)
@@ -184,7 +183,7 @@ func (p *pass) buildDue(si *v1alpha1.SourceImage, builds []v1alpha1.PatchBuild, 
 	// The source's platforms changed since the last build (the cluster now requires another platform, say):
 	// build now rather than waiting for the rescan interval.
 	if !slices.Equal(platformNames(last.Spec.Platforms), platformNames(si.Spec.Platforms)) {
-		return cmp.Or(reason, "PlatformsChanged")
+		return cmp.Or(reason, v1alpha1.ReasonPlatformsChanged)
 	}
 	if promoted := last.Status.Promoted; promoted != nil && (verified == nil || verified.Digest != promoted.Digest) {
 		// Wait for the catalog to verify the promoted patch before deciding anything else, but not forever:
@@ -196,7 +195,7 @@ func (p *pass) buildDue(si *v1alpha1.SourceImage, builds []v1alpha1.PatchBuild, 
 		si.Status.Gap = fmt.Sprintf("promoted %s doesn't verify", promoted.Tag)
 	}
 	if reason == "" && age(&last.CreationTimestamp) >= wait {
-		return "Rescan"
+		return v1alpha1.ReasonRescan
 	}
 	return reason
 }

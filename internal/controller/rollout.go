@@ -83,6 +83,11 @@ func (p *pass) stepRollout(ro *v1alpha1.PatchRollout) time.Duration {
 	}
 	before := ro.Status.Phase
 	after := p.advanceRollout(ro)
+	// Messages quote images, errors and what teams write, and all of them together have to fit in one object.
+	ro.Status.Message = trimMessage(ro.Status.Message)
+	for i := range ro.Status.Workloads {
+		ro.Status.Workloads[i].Message = trimMessage(ro.Status.Workloads[i].Message)
+	}
 	if ro.Status.Phase != before {
 		announce(p, ro, "Rollout", ro.Status.Phase, ro.Status.Message, rolloutsTotal)
 	}

@@ -1,4 +1,4 @@
-CONTROLLER_GEN ?= $(CURDIR)/bin/controller-gen
+CONTROLLER_GEN ?= go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 # Copa release in the worker image. Update the checksums, from the release's copacetic_checksums.txt, with the version.
 COPA_VERSION ?= 0.16.0
 COPA_SHA256_amd64 ?= 49fcebeaf5456b7aaaf9f9d2d03d89601e87138107d6567dd1e7b19ad81fa196
@@ -25,9 +25,13 @@ build:
 	go build -o bin/copa-rollout-controller ./cmd/controller
 	go build -o bin/copa-worker ./cmd/worker
 
+.PHONY: check
+check: generate lint build test ## Run everything CI runs.
+	git ls-files -z '*.sh' hack/kubectl-copa | grep -zv demo-magic.sh | xargs -0 shellcheck -S error
+
 .PHONY: test
 test:
-	go test ./...
+	go test -race ./...
 
 .PHONY: lint
 lint: ## Run the lint gates in .golangci.yml.

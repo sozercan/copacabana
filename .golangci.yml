@@ -24,8 +24,10 @@ linters:
     - unconvert
     - wastedassign
     - modernize
-    # Security.
+    # Security, and which component can do what.
     - gosec
+    - depguard
+    - forbidigo
     # The gates themselves.
     - nolintlint
   settings:
@@ -46,11 +48,36 @@ linters:
     nolintlint:
       require-explanation: true
       require-specific: true
+    depguard:
+      rules:
+        jobs:
+          files: ["**/internal/worker/**", "**/internal/attest/**", "**/internal/registry/**", "**/internal/imageref/**", "**/cmd/worker/**"]
+          deny:
+            - {pkg: k8s.io/client-go, desc: Job pods have no Kubernetes identity}
+            - {pkg: sigs.k8s.io/controller-runtime, desc: Job pods have no Kubernetes identity}
+        api:
+          files: ["**/api/**"]
+          deny:
+            - {pkg: github.com/sozercan/copacabana/internal, desc: the API types are used by everything else}
+        references:
+          files: ["**/internal/controller/**", "**/internal/worker/**"]
+          deny:
+            - {pkg: github.com/google/go-containerregistry/pkg/name, desc: "use imageref, so that every spelling of an image is the same image"}
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^attest\.(Sign|ReadPrivateKey|GenerateKey)$
+          msg: only the verify Job signs; the controller checks signatures
+        - pattern: ^(registry\.)?Client\.Push(Artifact)?$
+          msg: only Jobs write to registries
   exclusions:
     generated: strict
     rules:
       - path: _test\.go
-        linters: [cyclop, dupl, errcheck, forcetypeassert, funlen, gocognit, gosec, unparam]
+        linters: [cyclop, dupl, errcheck, forbidigo, forcetypeassert, funlen, gocognit, gosec, unparam]
+      # Its rules are about the controller.
+      - path-except: ^(internal|cmd)/controller/
+        linters: [forbidigo]
       # A test tool that forges patches on purpose.
       - path: ^hack/
         linters: [errcheck]

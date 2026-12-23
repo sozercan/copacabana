@@ -88,31 +88,8 @@ These have gaps, such as [what a signature doesn't prove](docs/limits.md).
 
 | Page | What's in it |
 | --- | --- |
-| [Design](docs/design.md) | The problem, the options and why it's built this way |
 | [Pilot](docs/pilot.md) | How to try it on real workloads, and what 20 public images showed |
 | [Running it](docs/running.md) | Commands, modes and deploy options |
-| [Implementation](docs/implementation.md) | APIs, rollout phases, admission and jobs |
-| [Validation](docs/validation.md) | What was tested, how, and the bugs it found |
 | [Limits](docs/limits.md) | What it doesn't do yet |
-
-<details>
-<summary>Repository layout</summary>
-
-```
-api/v1alpha1/          CRD types
-cmd/controller/        copa-rollout-controller
-cmd/worker/            copa-worker: scan | build | verify | keygen
-internal/controller/   one Controller: inventory, sourceimage + catalog, patchbuild + jobs, rollout + swaps + workloads,
-                       missedswap. pass.go is what they share: read, decide, write, and stop at the first error
-internal/worker/       scan, build and verify steps; each takes a typed JSON task
-internal/attest/       in-toto statement, DSSE ed25519 sign/verify
-internal/registry/     go-containerregistry helpers: resolve, tags, artifacts with subjects, referrers
-internal/imageref/     normalization, aliases, floating-tag detection
-config/                CRDs, RBAC, admission policies, builder namespace, in-cluster registry, controller
-hack/                  kind-up.sh, deploy.sh, demo.sh, e2e.sh, uninstall.sh, kubectl-copa plugin; edge/ scenarios;
-                       forge/ forged patches
-```
-
-</details>
 
 [MIT](LICENSE)
