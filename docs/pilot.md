@@ -9,14 +9,24 @@ the patched digest in each team's deployment config. Git then shows what runs, a
 do the rollout and the rollback. Swapping images at admission stays experimental. It's worth the extra machinery only if
 the pilot shows that PRs are too slow.
 
-The PR automation isn't built. It depends on where teams keep their deployment config and which bot they use.
+The PR automation isn't built. It depends on where teams keep their deployment config and which bot they use, and these
+need an answer first:
+
+- **The original image must stay recorded.** Once a PR puts `patched/...@sha256:...` in the config, the controller sees
+  that as the source and loses the image it was built from. Git needs both: the version the team chose, and the patched
+  digest that runs. Test two patches in a row, not one.
+- **Merging isn't a rollout.** Kubernetes doesn't roll a failed Deployment back by itself, and not every GitOps setup
+  does. Decide what puts the last good digest back in Git, and what stops the failed one from being proposed again.
+- **The baseline is what you have.** A central Copa pipeline that's fed the list of running images, with an auto-merging
+  update bot, may be enough without a controller in the cluster.
 
 ## Run it
 
-Use a non-production cluster. Neither step changes a running workload.
+Use a non-production cluster. Labelling a pod template restarts that workload's pods once. Nothing else here restarts
+or changes them, as long as no namespace has `copa.sh/approval=automatic` and nobody creates a `PatchApproval`.
 
 1. **Report only.** Deploy with `MODE=report-only`, then label namespaces `copa.sh/patching=enabled` and pod templates
-   `copa.sh/rollout=enabled`. Adding the pod-template label restarts those pods once.
+   `copa.sh/rollout=enabled`.
 
    ```sh
    kubectl get sourceimages
@@ -41,6 +51,9 @@ Use a non-production cluster. Neither step changes a running workload.
 | How many images can be patched? | Sources with a verified patch, out of those with fixes. Group the rest by reason |
 | How long is a fix available before it runs, today? | From the distro's fix to the pod's start, for a sample of recent PRs: time to open, to merge, to deploy |
 | How much of that would auto-merge remove? | The time to merge, plus any wait for a scheduled scan |
+
+This shows which images can be patched. It doesn't measure how fast or how safely PRs deliver patches: past merge times
+only hint at that. Trying it on one application, with a second patch, a version upgrade and a rollback, does.
 
 Report images as patched or not, rather than by number of findings. Counts are dominated by packages that don't run.
 

@@ -199,6 +199,9 @@ Unit tests: `make test`.
   ValidatingAdmissionPolicies to opted-in namespaces, dry-run pods and pod-template annotation changes. Not bound
   per namespace.
 - **Policy:** configured with controller flags. There is no `PatchPolicy` resource yet.
+- **What a signature means:** the verify Job found the source's layers unchanged underneath, the same image config, and a
+  better scan. It doesn't compare files, so it wouldn't notice a compromised build that added a layer replacing the
+  application's own files.
 - **A compromised controller** can't reach nodes, or run arbitrary images in teams' namespaces by itself. It does choose
   what the verify Job checks and which registries and scanner that Job uses, so it could still get a bad patch signed.
 - **NetworkPolicy:** job pods can reach the internet but not team pods or nodes. Under kindnet the API server
