@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,5 +65,23 @@ func TestVerify(t *testing.T) {
 	}
 	if _, err := Verify(tampered, pub, patchDigest); err == nil {
 		t.Error("accepted a tampered payload")
+	}
+}
+
+// A private key that can't be written leaves the public key alone, so the pair still matches.
+func TestGenerateKeyKeepsPairTogether(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "signing.key"), 0o700); err != nil { // can't be written as a file
+		t.Fatal(err)
+	}
+	public := filepath.Join(dir, "signing.pub")
+	if err := os.WriteFile(public, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := GenerateKey(dir); err == nil {
+		t.Error("no error")
+	}
+	if got, err := os.ReadFile(public); err != nil || string(got) != "old" {
+		t.Errorf("public key replaced: %q, %v", got, err)
 	}
 }

@@ -149,10 +149,11 @@ func GenerateKey(dir string) error {
 	if err := errors.Join(privateErr, publicErr); err != nil {
 		return err
 	}
-	return errors.Join(
-		os.WriteFile(filepath.Join(dir, "signing.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateDER}), 0o600),
-		os.WriteFile(filepath.Join(dir, "signing.pub"), pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicDER}), 0o644), //nolint:gosec // it's public
-	)
+	// One after the other: a new public key next to an old private key would make every later signature worthless.
+	if err := os.WriteFile(filepath.Join(dir, "signing.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateDER}), 0o600); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "signing.pub"), pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicDER}), 0o644) //nolint:gosec // it's public
 }
 
 // ReadPrivateKey reads a PEM ed25519 private key.
