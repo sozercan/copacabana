@@ -294,6 +294,8 @@ func (r *InventoryReconciler) isExact(ctx context.Context, p imageref.Parsed) bo
 	if time.Since(c.at) < exactTagInterval {
 		return c.exact
 	}
+	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
 	tags, err := r.Registry.ListTags(ctx, p.Repository)
 	if err != nil {
 		logf.FromContext(ctx).Info("can't list tags", "repository", p.Repository, "error", err.Error())
