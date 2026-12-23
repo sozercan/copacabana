@@ -138,6 +138,7 @@ if $GATEKEEPER; then
     echo "couldn't push the unsigned demo image:" >&2; cat "$creds/log" >&2; rm -rf "$creds"; exit 1
   fi
   rm -rf "$creds"
+  UNSIGNED=$(crane digest --insecure 127.0.0.1:5443/patched/demo/nginx:unsigned)
   IN_CLUSTER=registry.copa-registry.svc.cluster.local:5000
 
   step "Only signed patches run"
@@ -150,7 +151,7 @@ if $GATEKEEPER; then
   say "Now an image someone pushed into patched/ by hand. It never went through the verify Job:"
   run "oras discover --insecure 127.0.0.1:5443/patched/demo/nginx:unsigned"
   say "Nothing is attached to it, so there's no signature. A pod that names it:"
-  run "kubectl run check -n default --image=$IN_CLUSTER/patched/demo/nginx:unsigned --dry-run=server"
+  run "kubectl run check -n default --image=$IN_CLUSTER/patched/demo/nginx@$UNSIGNED --dry-run=server"
   say "is denied. (Images outside patched/, like the original nginx, aren't checked by this policy.)"
 fi
 

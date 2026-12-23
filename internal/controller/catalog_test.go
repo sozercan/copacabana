@@ -207,6 +207,12 @@ func TestCandidateRecheckedBeforeSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	trusted := f.cat.Config.PublicKey
+	// Not covering a platform that became required is just as final.
+	f.cat.Config.Platforms = []string{"linux/amd64", "linux/arm64"}
+	more := []v1alpha1.PlatformDigest{{Platform: "linux/amd64", Digest: catalogPlatformSrc}, {Platform: "linux/arm64", Digest: catalogSourceDigest}}
+	if err := f.cat.Recheck(f.ctx, *cand, catalogSourceDigest, more); !errors.Is(err, errRejected) {
+		t.Errorf("missing platform: %v", err)
+	}
 	for _, tc := range []struct {
 		name string
 		key  ed25519.PublicKey
@@ -219,7 +225,7 @@ func TestCandidateRecheckedBeforeSelection(t *testing.T) {
 		ro := rollout()
 		ro.Spec = v1alpha1.PatchRolloutSpec{Source: catalogReference, SourceDigest: catalogSourceDigest, Candidate: *cand}
 		ro.Status.Phase = v1alpha1.RolloutSelecting
-		if _, err := r.selectCandidate(f.ctx, ro); tc.want == v1alpha1.RolloutSuperseded && !errors.Is(err, errUntrusted) || tc.want != v1alpha1.RolloutSuperseded && err != nil && !apierrors.IsForbidden(err) {
+		if _, err := r.selectCandidate(f.ctx, ro); tc.want == v1alpha1.RolloutSuperseded && !errors.Is(err, errRejected) || tc.want != v1alpha1.RolloutSuperseded && err != nil && !apierrors.IsForbidden(err) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 		if _, err := r.step(f.ctx, ro); tc.want == v1alpha1.RolloutSuperseded && (err != nil || ro.Status.Phase != tc.want) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Enforces Notation signatures on patched images with Gatekeeper and Ratify, Gatekeeper's external data provider
 # for signature verification (deploy with NOTATION=true first). Pods whose images come from the patched prefix
-# must carry a signature from the test certificate; other images aren't sent to Ratify.
+# must be named by digest and carry a signature from the test certificate; other images aren't sent to Ratify.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 CERT=$ROOT/hack/.keys/notation/copa-test.crt
@@ -90,6 +90,13 @@ spec:
       patched := [img | img := images[_]; startswith(img, input.parameters.prefixes[_])]
 
       remote_data := external_data({"provider": "ratify-provider", "keys": patched})
+
+      # A tag can move to unsigned content after it's checked and before the node pulls it.
+      violation[{"msg": msg}] {
+        img := patched[_]
+        not re_match("@sha256:[a-f0-9]{64}$", img)
+        msg := sprintf("patched image %s must be named by digest", [img])
+      }
 
       violation[{"msg": msg}] {
         count(patched) > 0

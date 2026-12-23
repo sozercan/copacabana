@@ -51,28 +51,33 @@ func TestCheckPodsLooksOnlyAtItsSource(t *testing.T) {
 		pod     *corev1.Pod
 		source  string
 		want    target
-		images  map[string]string
-		problem string // substring, or "" for none
+		asks    []corev1.Container // the Deployment's template; one container named web asking for src if empty
+		problem string             // substring, or "" for none
 	}{
 		{name: "one patched container", pod: webPod("p", restartT, "web="+src, web)},
 		{name: "second patched image", pod: webPod("p", restartT, "web="+src+",cache=redis:7.2.3", web, cache)},
 		{name: "unpatched container whose name ends the patched one's",
-			pod: webPod("p", restartT, "my-web="+src, corev1.Container{Name: "my-web", Image: wantRef}, corev1.Container{Name: "web", Image: "example.com/sidecar:1.0.0"})},
+			pod:  webPod("p", restartT, "my-web="+src, corev1.Container{Name: "my-web", Image: wantRef}, corev1.Container{Name: "web", Image: "example.com/sidecar:1.0.0"}),
+			asks: []corev1.Container{{Name: "my-web", Image: "nginx:1.25.3"}, {Name: "web", Image: "example.com/sidecar:1.0.0"}}},
+		{name: "rewritten by another webhook before the swap", pod: webPod("p", restartT, "", corev1.Container{Name: "web", Image: pinnedSrc}), problem: "want " + wantRef},
 		{name: "another patch of the same source", pod: webPod("p", restartT, "web="+src, corev1.Container{Name: "web", Image: "reg/patched/nginx@" + otherDigest}), problem: "want " + wantRef},
 		{name: "unswapped", pod: webPod("p", restartT, "", corev1.Container{Name: "web", Image: "nginx:1.25.3"}), problem: "missed swap"},
 		{name: "unswapped with a stale annotation", pod: webPod("p", restartT, "web=redis:7.2.3", corev1.Container{Name: "web", Image: "nginx:1.25.3"}), problem: "missed swap"},
 		{name: "digest reference recovered to itself", source: pinnedSrc, want: pinned,
-			pod: webPod("p", restartT, "web="+pinnedSrc, corev1.Container{Name: "web", Image: pinnedSrc})},
-		{name: "tag recovered to the digest another container has a patch for", source: pinnedSrc, images: map[string]string{"nginx:1.25.3": pinnedSrc},
-			pod: webPod("p", restartT, "init="+pinnedSrc+",web=nginx:1.25.3", corev1.Container{Name: "init", Image: wantRef}, corev1.Container{Name: "web", Image: pinnedSrc})},
+			pod: webPod("p", restartT, "web="+pinnedSrc, corev1.Container{Name: "web", Image: pinnedSrc}), asks: []corev1.Container{{Name: "web", Image: pinnedSrc}}},
+		{name: "tag recovered to the digest another container has a patch for", source: pinnedSrc,
+			asks: []corev1.Container{{Name: "init", Image: pinnedSrc}, {Name: "web", Image: "nginx:1.25.3"}},
+			pod:  webPod("p", restartT, "init="+pinnedSrc+",web=nginx:1.25.3", corev1.Container{Name: "init", Image: wantRef}, corev1.Container{Name: "web", Image: pinnedSrc})},
 		{name: "pod from a later restart", pod: webPod("p", "2026-01-01T00:05:00Z", "web="+src, web)},
 		{name: "only pods from before the restart", pod: webPod("p", "2025-12-31T00:00:00Z", "web="+src, web), problem: "no pods"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := optedIn("web", "u1")
 			d.Status.AvailableReplicas = 2
-			sw := &v1alpha1.SwapList{ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.SwapListName, Namespace: "team"}, Spec: v1alpha1.SwapListSpec{Images: tc.images}}
-			r := newRolloutReconciler(t, d, tc.pod, sw)
+			if tc.asks != nil {
+				d.Spec.Template.Spec.Containers = tc.asks
+			}
+			r := newRolloutReconciler(t, d, tc.pod)
 			if tc.source == "" {
 				tc.source = src
 			}
@@ -765,5 +770,21 @@ func TestProbePodCopiesWorkload(t *testing.T) {
 	}
 	if !probes["web"] || probes["cache"] {
 		t.Errorf("probes = %v", probes)
+	}
+}
+
+// A StatefulSet's template mounts volumes that only its controller adds to the pods.
+func TestProbePodOfStatefulSet(t *testing.T) {
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "team"}}
+	sts.Spec.Template.Labels = map[string]string{v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue}
+	sts.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: "conf"}}
+	sts.Spec.Template.Spec.Containers = []corev1.Container{{Name: "db", Image: "nginx:1.25.3",
+		VolumeMounts: []corev1.VolumeMount{{Name: "conf"}, {Name: "data"}}, VolumeDevices: []corev1.VolumeDevice{{Name: "raw"}}}}
+	pod, _, err := newRolloutReconciler(t, sts).probePod(context.Background(), rollout())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := pod.Spec.Volumes; len(v) != 2 || v[1].Name != "data" || v[1].EmptyDir == nil || len(pod.Spec.Containers[0].VolumeDevices) != 0 {
+		t.Errorf("volumes = %+v, devices = %+v", v, pod.Spec.Containers[0].VolumeDevices)
 	}
 }

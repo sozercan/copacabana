@@ -81,16 +81,17 @@ func (c *Catalog) Latest(ctx context.Context, sourceRepo, sourceDigest, referenc
 	return nil, errors.Join(rejected...)
 }
 
-// errUntrusted means a patch was read, and doesn't verify with the key trusted now.
-var errUntrusted = errors.New("no valid attestation from the trusted key")
+// errRejected means a patch was read and can't be used: it isn't signed with the key trusted now, its attestation
+// doesn't match it, or it doesn't cover a platform that's required now. Reading it again won't change that.
+var errRejected = errors.New("patch rejected")
 
-// Recheck verifies a patch that was found earlier. The trusted key can have changed since. The error is errUntrusted
-// if it definitely doesn't verify, and something else if that couldn't be determined.
+// Recheck verifies a patch that was found earlier. The trusted key can have changed since. The error is errRejected
+// if it definitely can't be used, and something else if that couldn't be determined.
 func (c *Catalog) Recheck(ctx context.Context, patch v1alpha1.PatchRef, sourceDigest string, sourcePlatforms []v1alpha1.PlatformDigest) error {
 	repo := attest.SubjectName(patch.Ref)
 	ref, err := c.verifyAt(ctx, repo, repo+"@"+patch.Digest, patch.Tag, sourceDigest, sourcePlatforms)
 	if registry.IsNotFound(err) || err == nil && ref == nil {
-		return errUntrusted
+		return fmt.Errorf("%w: %s is gone or was built from another source", errRejected, patch.Ref)
 	}
 	return err
 }
@@ -107,7 +108,7 @@ func (c *Catalog) verifyAt(ctx context.Context, repo, at, tag, sourceDigest stri
 		return nil, err
 	}
 	if !desc.MediaType.IsIndex() {
-		return nil, fmt.Errorf("%s:%s is not an index", repo, tag)
+		return nil, fmt.Errorf("%w: %s:%s is not an index", errRejected, repo, tag)
 	}
 	idx, err := desc.ImageIndex()
 	if err != nil {
@@ -157,7 +158,7 @@ func (c *Catalog) verifyAt(ctx context.Context, repo, at, tag, sourceDigest stri
 	if unread != nil {
 		return nil, fmt.Errorf("%s:%s: reading an attestation: %w", repo, tag, unread)
 	}
-	return nil, fmt.Errorf("%s:%s has %w", repo, tag, errUntrusted)
+	return nil, fmt.Errorf("%w: %s:%s has no valid attestation from the trusted key", errRejected, repo, tag)
 }
 
 func patchRefFromStatement(st *attest.Statement, pinned, digest string, manifests []v1.Descriptor, sourcePlatforms []v1alpha1.PlatformDigest, required []string) (*v1alpha1.PatchRef, error) {
@@ -173,10 +174,10 @@ func patchRefFromStatement(st *attest.Statement, pinned, digest string, manifest
 	covered := map[string]bool{}
 	for _, p := range st.Predicate.Platforms {
 		if !inIndex[p.PatchedDigest] {
-			return nil, fmt.Errorf("attestation names %s, which isn't in the index", p.PatchedDigest)
+			return nil, fmt.Errorf("%w: attestation names %s, which isn't in the index", errRejected, p.PatchedDigest)
 		}
 		if want, ok := srcByPlatform[p.Platform]; ok && want != p.SourceDigest {
-			return nil, fmt.Errorf("attestation says %s was built from %s, source has %s", p.Platform, p.SourceDigest, want)
+			return nil, fmt.Errorf("%w: attestation says %s was built from %s, source has %s", errRejected, p.Platform, p.SourceDigest, want)
 		}
 		covered[p.Platform] = true
 		ref.Platforms = append(ref.Platforms, v1alpha1.PlatformPatch{
@@ -185,11 +186,11 @@ func patchRefFromStatement(st *attest.Statement, pinned, digest string, manifest
 		})
 	}
 	if len(inIndex) != len(st.Predicate.Platforms) {
-		return nil, fmt.Errorf("index has %d manifests but the attestation covers %d", len(inIndex), len(st.Predicate.Platforms))
+		return nil, fmt.Errorf("%w: index has %d manifests but the attestation covers %d", errRejected, len(inIndex), len(st.Predicate.Platforms))
 	}
 	for _, p := range required {
 		if _, inSource := srcByPlatform[p]; inSource && !covered[p] {
-			return nil, fmt.Errorf("patch doesn't cover required platform %s", p)
+			return nil, fmt.Errorf("%w: patch doesn't cover required platform %s", errRejected, p)
 		}
 	}
 	slices.SortFunc(ref.Platforms, func(a, b v1alpha1.PlatformPatch) int {

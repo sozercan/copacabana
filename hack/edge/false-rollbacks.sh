@@ -12,6 +12,7 @@
 #   t-optout    the namespace opts out during the soak: paused, then finishes after opting in again
 #   t-crash     every controller replica is killed during the restart and again during a back-out
 #   t-moves     the tag moves to other content and back: patched each time
+#   t-sts       only a StatefulSet with a volume claim template: selected, though not restarted
 #   t-leftover  copa.sh/fail-rollout=true set before the rollout: held, then resumes once it's removed
 set -euo pipefail
 K="kubectl --context ${KCTX:-kind-copa}"
@@ -67,7 +68,7 @@ $3
 YAML
 }
 
-for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-crash t-moves t-leftover; do ns $n; done
+for n in t-pair t-names t-soak t-unready t-digest t-pss t-optout t-crash t-moves t-sts t-leftover; do ns $n; done
 crane copy --platform linux/amd64 localhost:5001/library/nginx:1.25.3-alpine localhost:5001/edge/moves:1.0.0 2>/dev/null
 $K -n t-pss create quota compute --hard=requests.cpu=2,limits.memory=2Gi >/dev/null
 $K label namespace t-pss pod-security.kubernetes.io/enforce=restricted >/dev/null
@@ -88,6 +89,20 @@ deploy t-pss 1 "      - name: cache
 deploy t-optout 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
 deploy t-crash 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}"
 deploy t-moves 1 "      - {name: web, image: 'kind-registry:5000/edge/moves:1.0.0', readinessProbe: $NGINX_PROBE}"
+$K apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: db, namespace: t-sts}
+spec:
+  replicas: 1
+  serviceName: db
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db, copa.sh/rollout: enabled}}
+    spec: {containers: [{name: db, image: "$REDIS", volumeMounts: [{name: data, mountPath: /data}]}]}
+  volumeClaimTemplates:
+  - {metadata: {name: data}, spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 10Mi}}}}
+YAML
 deploy t-leftover 2 "      - {name: web, image: '$NGINX', readinessProbe: $NGINX_PROBE}" "copa.sh/fail-rollout: 'true'"
 
 # The leftover back-out holds the rollout; removing it lets the same rollout go ahead.
@@ -138,7 +153,7 @@ result "namespace opted out during soak" "Selecting paused" "$(cut -d: -f1 "$TMP
 result "scale-up during soak" Soaking "$(cat "$TMP/scaled")"
 result "t-unready was soaking when readiness broke" Soaking "$(cat "$TMP/broken")"
 
-for n in t-names t-soak t-leftover t-digest t-pss t-optout; do wait_for 900 "finished $n 1" || true; done
+for n in t-names t-soak t-leftover t-digest t-pss t-optout t-sts; do wait_for 900 "finished $n 1" || true; done
 wait_for 900 "finished t-pair 2" || true
 wait_for 900 "finished t-unready 1" || true
 result "two patched images in one pod" "Succeeded Succeeded" "$(phases t-pair)"; describe t-pair
@@ -146,6 +161,7 @@ result "container name that ends another's" Succeeded "$(phases t-names)"; descr
 result "scaled up, then to zero, during soak" Succeeded "$(phases t-soak)"; describe t-soak
 result "readiness lost for good during soak" RolledBack "$(phases t-unready)"; describe t-unready
 result "restricted Pod Security and a quota" Succeeded "$(phases t-pss)"; describe t-pss
+result "only a StatefulSet" Succeeded "$(phases t-sts)"; describe t-sts
 result "namespace opted in again" Succeeded "$(phases t-optout)"; describe t-optout
 result "leftover back-out removed" Succeeded "$(phases t-leftover)"; describe t-leftover
 

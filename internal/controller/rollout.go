@@ -211,7 +211,7 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		return ctrl.Result{Requeue: true}, nil
 
 	case v1alpha1.RolloutSelecting:
-		if blocker, err := r.selectCandidate(ctx, ro); errors.Is(err, errUntrusted) {
+		if blocker, err := r.selectCandidate(ctx, ro); errors.Is(err, errRejected) {
 			ro.Status.Phase = v1alpha1.RolloutSuperseded
 			ro.Status.Message = "not selected: " + err.Error()
 			return ctrl.Result{}, nil
@@ -906,7 +906,9 @@ func (r *RolloutReconciler) probePod(ctx context.Context, ro *v1alpha1.PatchRoll
 		for _, c := range append(slices.Clone(t.spec.InitContainers), t.spec.Containers...) {
 			probes[c.Name] = isSource(c.Image, ro.Spec.Source)
 		}
-		return &corev1.Pod{ObjectMeta: meta, Spec: *t.spec.DeepCopy()}, probes, nil
+		spec := t.spec.DeepCopy()
+		addMissingVolumes(spec)
+		return &corev1.Pod{ObjectMeta: meta, Spec: *spec}, probes, nil
 	}
 	p, err := imageref.Parse(ro.Spec.Source)
 	if err != nil {
@@ -927,6 +929,27 @@ func (r *RolloutReconciler) probePod(ctx context.Context, ro *v1alpha1.PatchRoll
 			},
 		}},
 	}}, map[string]bool{"probe": true}, nil
+}
+
+// addMissingVolumes makes a StatefulSet's pod template valid by itself: its controller adds the volumes for
+// volumeClaimTemplates to each pod. The probe never runs, so empty ones will do.
+func addMissingVolumes(spec *corev1.PodSpec) {
+	have := map[string]bool{}
+	for _, v := range spec.Volumes {
+		have[v.Name] = true
+	}
+	for _, cs := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range cs {
+			for _, m := range cs[i].VolumeMounts {
+				if !have[m.Name] {
+					have[m.Name] = true
+					spec.Volumes = append(spec.Volumes, corev1.Volume{Name: m.Name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+				}
+			}
+			// A raw block device needs a real claim.
+			cs[i].VolumeDevices = slices.DeleteFunc(cs[i].VolumeDevices, func(d corev1.VolumeDevice) bool { return !have[d.Name] })
+		}
+	}
 }
 
 // progress restarts Pending workloads within the concurrency limit and checks the ones restarting.
@@ -1160,9 +1183,11 @@ func (r *RolloutReconciler) checkPods(ctx context.Context, d *appsv1.Deployment,
 	if err := r.List(ctx, &pods, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: sel}); err != nil {
 		return 0, "", err
 	}
-	sw, _, err := r.getSwapList(ctx, d.Namespace)
-	if err != nil {
-		return 0, "", err
+	// The template says which containers ask for the source. The pod can't: another webhook may have rewritten the
+	// image before admission looked for it, and then nothing in the pod shows that it should have been swapped.
+	names := map[string]bool{}
+	for _, c := range append(slices.Clone(d.Spec.Template.Spec.InitContainers), d.Spec.Template.Spec.Containers...) {
+		names[c.Name] = isSource(c.Image, source)
 	}
 	var restarts int32
 	checked := 0
@@ -1172,20 +1197,10 @@ func (r *RolloutReconciler) checkPods(ctx context.Context, d *appsv1.Deployment,
 			continue
 		}
 		checked++
-		swapped := swappedImages(pod.Annotations[v1alpha1.AnnotationSwapped])
-		names := map[string]bool{}
 		for _, c := range append(slices.Clone(pod.Spec.InitContainers), pod.Spec.Containers...) {
-			orig, isSwapped := swapped[c.Name]
-			asked := isSwapped && isSource(orig, source)
-			// Running the source itself counts too, unless admission put it there for another reference: a tag
-			// recovered to its pinned digest, which can be the source of this rollout.
-			byAdmission := isSwapped && orig != c.Image && sw.Spec.Images[orig] == c.Image
-			unswapped := isSource(c.Image, source) && !byAdmission
 			switch {
-			case !asked && !unswapped:
-			case c.Image == want.ref:
-				names[c.Name] = true
-			case unswapped:
+			case !names[c.Name] || sameImage(c.Image, want.ref):
+			case isSource(c.Image, source):
 				return 0, fmt.Sprintf("pod %s container %s runs the unswapped source %s (missed swap)", pod.Name, c.Name, c.Image), nil
 			default:
 				return 0, fmt.Sprintf("pod %s container %s runs %s, want %s", pod.Name, c.Name, c.Image, want.ref), nil
@@ -1216,6 +1231,12 @@ func (r *RolloutReconciler) checkPods(ctx context.Context, d *appsv1.Deployment,
 func isSource(image, source string) bool {
 	p, err := imageref.Parse(image)
 	return err == nil && p.Canonical() == source
+}
+
+// sameImage reports whether two image strings mean the same reference.
+func sameImage(a, b string) bool {
+	p, err := imageref.Parse(b)
+	return a == b || err == nil && isSource(a, p.Canonical())
 }
 
 // restartedSince reports whether a pod or pod template has the restart at restartedAt or a later one. Another rollout
