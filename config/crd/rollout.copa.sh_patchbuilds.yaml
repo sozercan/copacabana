@@ -125,8 +125,13 @@ spec:
                   type: object
                 type: array
               reason:
-                description: 'Reason the build was started: NewSource, Rescan, Manual,
-                  Forced or PlatformsChanged.'
+                description: Reason the build was started.
+                enum:
+                - NewSource
+                - Rescan
+                - Manual
+                - Forced
+                - PlatformsChanged
                 type: string
               reference:
                 description: Reference is the tag reference used to name the patched

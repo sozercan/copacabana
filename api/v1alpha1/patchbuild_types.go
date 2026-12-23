@@ -25,6 +25,19 @@ func (p BuildPhase) Terminal() bool {
 	return p == BuildPromoted || p == BuildNothingToFix || p == BuildFailed || p == BuildScanned
 }
 
+// BuildReason is why a PatchBuild was started.
+// +kubebuilder:validation:Enum=NewSource;Rescan;Manual;Forced;PlatformsChanged
+type BuildReason string
+
+// Reasons to build.
+const (
+	ReasonNewSource        BuildReason = "NewSource"
+	ReasonRescan           BuildReason = "Rescan"
+	ReasonManual           BuildReason = "Manual"           // copa.sh/rebuild on the SourceImage
+	ReasonForced           BuildReason = "Forced"           // copa.sh/rebuild=force: patches even without new fixes
+	ReasonPlatformsChanged BuildReason = "PlatformsChanged" // the cluster needs a platform the last build didn't cover
+)
+
 // PatchBuildSpec describes one attempt to scan and patch a source digest.
 type PatchBuildSpec struct {
 	// SourceImage is the name of the SourceImage this build is for.
@@ -43,9 +56,9 @@ type PatchBuildSpec struct {
 	// ScanOnly stops after scanning the source. Used in report-only mode.
 	// +optional
 	ScanOnly bool `json:"scanOnly,omitempty"`
-	// Reason the build was started: NewSource, Rescan, Manual, Forced or PlatformsChanged.
+	// Reason the build was started.
 	// +optional
-	Reason string `json:"reason,omitempty"`
+	Reason BuildReason `json:"reason,omitempty"`
 }
 
 // PlatformBuild tracks one platform of a build.
