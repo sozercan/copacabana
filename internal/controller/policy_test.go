@@ -507,13 +507,18 @@ func TestAdmissionFailureModes(t *testing.T) {
 
 func TestPermissions(t *testing.T) {
 	as := connect(t)
-	const yes, no = true, false
-	for _, tc := range []struct {
+	const (
+		yes, no = true, false
+		scan    = "system:serviceaccount:copa-builder:copa-scan"
+		build   = "system:serviceaccount:copa-builder:copa-build"
+		verify  = "system:serviceaccount:copa-verifier:copa-verify"
+	)
+	type access struct {
 		user, verb, resource, ns string
 		want                     bool
-	}{
+	}
+	cases := []access{
 		{controllerUser, "patch", "apps/deployments", "team", yes}, // first, so that the roles are in use when others are denied
-		{controllerUser, "get", "secrets", "", no},
 		{controllerUser, "update", "apps/deployments", "team", no},
 		{controllerUser, "delete", "apps/deployments", "team", no},
 		{controllerUser, "patch", "apps/statefulsets", "team", no},
@@ -524,10 +529,19 @@ func TestPermissions(t *testing.T) {
 		{controllerUser, "create", "rollout.copa.sh/patchapprovals", "team", no}, // it can't approve its own patches
 		{controllerUser, "update", "rollout.copa.sh/patchrollouts", "team", yes},
 		{controllerUser, "patch", "admissionregistration.k8s.io/mutatingadmissionpolicies", "", no},
-		{"system:serviceaccount:copa-builder:copa-build", "get", "pods", "copa-builder", no},
-		{"system:serviceaccount:copa-builder:copa-scan", "get", "configmaps", "copa-builder", no},
-		{"system:serviceaccount:copa-verifier:copa-verify", "get", "secrets", "copa-verifier", no},
-	} {
+		{build, "get", "pods", "copa-builder", no},
+		{scan, "get", "configmaps", "copa-builder", no},
+	}
+	// Nobody reads Secrets, such as the signing key, through the API. A review without a namespace is only about access to
+	// all of them, so each one that has Secrets is asked about too.
+	for _, user := range []string{controllerUser, scan, build, verify} {
+		for _, ns := range []string{"", "copa-system", "copa-builder", "copa-verifier", "copa-registry"} {
+			for _, verb := range []string{"get", "list", "watch"} {
+				cases = append(cases, access{user, verb, "secrets", ns, no})
+			}
+		}
+	}
+	for _, tc := range cases {
 		group, resource, ok := strings.Cut(tc.resource, "/")
 		if !ok || group == "pods" {
 			group, resource = "", tc.resource
