@@ -56,7 +56,7 @@ it. It runs one replica on a ReadWriteOnce volume here.
   Job pods carry no token. Check on the target CNI.
 - **Old revisions** aren't garbage-collected. Any retention policy must keep revisions a SwapList selects or
   records as previous.
-- **Failed builds** wait for the next rescan interval before retrying.
+- **Failed builds** are retried after 10 minutes, then at doubling intervals up to the rescan interval.
 - **StatefulSets and DaemonSets** aren't restarted by the controller; their pods are patched when recreated.
 - **Copa failures** worth reporting upstream: Azure Linux 3 version check, distroless debian11 `busybox-static` 404.
 

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,5 +66,12 @@ func TestReportOnlyStopsUnfinishedBuilds(t *testing.T) {
 		if _, err := r.step(ctx, pb); err != nil || pb.Status.Phase != v1alpha1.BuildScanned {
 			t.Errorf("%+v: %s after the Job is gone, %v", tc, pb.Status.Phase, err)
 		}
+	}
+}
+
+func TestTrimMessageKeepsTheEnd(t *testing.T) {
+	got := trimMessage("copa patch failed: " + strings.Repeat("progress ", 200) + "detected Oracle image")
+	if len(got) > 620 || !strings.HasPrefix(got, "copa patch failed") || !strings.HasSuffix(got, "detected Oracle image") {
+		t.Errorf("%d bytes: %q", len(got), got)
 	}
 }
