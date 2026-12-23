@@ -37,7 +37,7 @@ spec:
       variables.entries.all(e,
         e.sourceDigest.matches('^sha256:[a-f0-9]{64}$') &&
         e.fallback.endsWith('@' + e.sourceDigest) &&
-        (e.source.startsWith(e.fallback.replace('@' + e.sourceDigest, ':')) || e.source.startsWith(e.fallback.replace('@' + e.sourceDigest, '@'))) &&
+        (e.source.startsWith(e.fallback.replace('@' + e.sourceDigest, ':')) || e.source == e.fallback) &&
         (!has(e.selected) || e.selected.ref.matches(variables.patchedRef)) &&
         (!has(e.previous) || e.previous.ref.matches(variables.patchedRef)))
     message: "selected and previous patches must be digest-pinned images under the patched prefix, and the fallback must pin the source's own repository to the source digest"

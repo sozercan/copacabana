@@ -119,6 +119,10 @@ spec:
   - name: verifier
     expression: request.namespace == 'copa-verifier'
   validations:
+  # The NetworkPolicies select Job pods by this label.
+  - expression: >-
+      object.spec.template.?metadata.?labels.orValue({})[?'copa.sh/stage'].orValue('') in ['scan', 'rescan', 'build', 'verify']
+    message: "copa Job pods must carry their copa.sh/stage label"
   - expression: >-
       !variables.pod.?hostNetwork.orValue(false) && !variables.pod.?hostPID.orValue(false) &&
       !variables.pod.?hostIPC.orValue(false) && !has(variables.pod.nodeName)

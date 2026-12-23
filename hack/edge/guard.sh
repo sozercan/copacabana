@@ -43,6 +43,7 @@ entry denied $HUB:1.25.3 "evil.example/nginx@$D" nginx:1.25.3
 entry denied evil.example/nginx:1.25.3 "evil.example/nginx@$D" nginx:1.25.3
 entry denied $HUB:1.25.3 "$HUB@$D" redis:7.2.3
 entry denied index.docker.io/evil/nginx:1.25.3 "index.docker.io/evil/nginx@$D" nginx:1.25.3
+entry denied "$HUB@${D%0}1" "$HUB@$D" "nginx@${D%0}1"
 entry denied "$HUB@$D" "$HUB@$D" "redis:1.25.3@$D"
 echo "- which Jobs the controller may create:"
 WORKER=$(kubectl -n copa-system get deploy copa-rollout-controller -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -o -- '--worker-image=[^"]*' | cut -d= -f2-)
@@ -50,7 +51,7 @@ job() { # WANT LABEL NAMESPACE SERVICEACCOUNT IMAGE EXTRA-CONTAINER-FIELDS EXTRA
   # WANT is "allowed", or part of the policy's message: any other error, such as a bad manifest, isn't a denial.
   local out
   if out=$(kubectl create --dry-run=server --as=$SA -f - 2>&1 <<YAML
-{apiVersion: batch/v1, kind: Job, metadata: {name: guard, namespace: $3}, spec: {template: {spec: {
+{apiVersion: batch/v1, kind: Job, metadata: {name: guard, namespace: $3}, spec: {template: {metadata: {labels: {${LABELS-copa.sh/stage: scan}}}, spec: {
   restartPolicy: Never, automountServiceAccountToken: false, serviceAccountName: $4,
   containers: [{name: worker, image: "$5", command: [/usr/local/bin/copa-worker]${6:+, $6}}]${7:+, $7}}}}}
 YAML
@@ -63,6 +64,7 @@ YAML
 }
 job allowed "a plain scan" copa-builder copa-scan "$WORKER"
 job allowed "verify with the signing key" copa-verifier copa-verify "$WORKER" "" "volumes: [{name: k, secret: {secretName: copa-signing-key}}]"
+LABELS='' job "copa.sh/stage label" "no stage label, so no NetworkPolicy" copa-builder copa-scan "$WORKER"
 job "privileged containers" "privileged" copa-builder copa-scan "$WORKER" "securityContext: {privileged: true}"
 job "only mount" "host path" copa-builder copa-scan "$WORKER" "" "volumes: [{name: h, hostPath: {path: /}}]"
 job "host's namespaces" "host PID" copa-builder copa-scan "$WORKER" "" "hostPID: true"

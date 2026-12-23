@@ -875,3 +875,21 @@ func TestWaitingRolloutEndsWhenTagMoves(t *testing.T) {
 		}
 	}
 }
+
+// A Deployment created while admission still handed out the failed candidate is recovered too.
+func TestRecoveryFindsNewDeployments(t *testing.T) {
+	onCandidate := webPod("late-1", "", "", corev1.Container{Name: "web", Image: wantRef})
+	onCandidate.Labels = map[string]string{"app": "late"}
+	restored := webPod("fine-1", "", "", corev1.Container{Name: "web", Image: pinnedSrc})
+	restored.Labels = map[string]string{"app": "fine"}
+	r := newRolloutReconciler(t, optedIn("web", "u1"), optedIn("late", "u2"), optedIn("fine", "u3"), onCandidate, restored)
+	ro := rollout()
+	ro.Status.Phase = v1alpha1.RolloutRollingBack
+	ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "web", UID: "u1", Phase: v1alpha1.WorkloadHealthy}}
+	if err := r.discoverOnCandidate(context.Background(), ro); err != nil {
+		t.Fatal(err)
+	}
+	if ws := ro.Status.Workloads; len(ws) != 2 || ws[1].Name != "late" || ws[1].Phase != v1alpha1.WorkloadPending {
+		t.Fatalf("workloads = %+v", ws)
+	}
+}

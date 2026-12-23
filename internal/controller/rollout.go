@@ -314,6 +314,9 @@ func (r *RolloutReconciler) step(ctx context.Context, ro *v1alpha1.PatchRollout)
 		} else if !ready {
 			return poll, nil
 		}
+		if err := r.discoverOnCandidate(ctx, ro); err != nil {
+			return ctrl.Result{}, err
+		}
 		done, failed, err := r.progress(ctx, ro, want)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -372,6 +375,31 @@ func (r *RolloutReconciler) recoveryReady(ctx context.Context, ro *v1alpha1.Patc
 	}
 	ok, _, err := r.dryRun(ctx, ro, want.ref)
 	return ok, err
+}
+
+// discoverOnCandidate adds Deployments created during recovery whose pods still got the candidate, because admission
+// hadn't applied the restored mapping yet. Others aren't recorded, and are looked at again on the next pass.
+func (r *RolloutReconciler) discoverOnCandidate(ctx context.Context, ro *v1alpha1.PatchRollout) error {
+	known := len(ro.Status.Workloads)
+	if err := r.discover(ctx, ro); err != nil {
+		return err
+	}
+	found := slices.Clone(ro.Status.Workloads[known:])
+	ro.Status.Workloads = ro.Status.Workloads[:known]
+	for _, w := range found {
+		if w.Phase != v1alpha1.WorkloadPending {
+			continue
+		}
+		runs, err := r.runsDigest(ctx, ro.Namespace, w.Name, ro.Spec.Candidate.Digest)
+		if err != nil {
+			return err
+		}
+		if runs {
+			w.Message = "recovery: pods were admitted with the candidate"
+			ro.Status.Workloads = append(ro.Status.Workloads, w)
+		}
+	}
+	return nil
 }
 
 // discover adds opted-in Deployments in the namespace that ask for the source and aren't tracked yet.
