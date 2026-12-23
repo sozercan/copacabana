@@ -1,0 +1,68 @@
+# Lint gates, picked for what generated code gets wrong: unhandled cases, swallowed errors, type escapes, dead code,
+# copy-paste and functions that keep growing. Fix the code instead of raising a limit. A //nolint has to name the linter
+# and say why.
+version: "2"
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    # Types: every case is handled, and nothing escapes the type system unchecked.
+    - exhaustive # switches on phases and other enums
+    - gochecksumtype # switches on the unions marked //sumtype:decl
+    - forcetypeassert
+    # Errors: none dropped, none compared or wrapped wrongly.
+    - errorlint
+    - nilerr
+    # Size: small functions, without nesting.
+    - cyclop
+    - gocognit
+    - nestif
+    - funlen
+    # Waste: nothing unused, copied or old-fashioned.
+    - dupl
+    - unparam
+    - unconvert
+    - wastedassign
+    - modernize
+    # Security.
+    - gosec
+    # The gates themselves.
+    - nolintlint
+  settings:
+    errcheck:
+      check-type-assertions: true
+    exhaustive:
+      default-signifies-exhaustive: false
+    gochecksumtype:
+      default-signifies-exhaustive: false
+    cyclop:
+      max-complexity: 15
+    gocognit:
+      min-complexity: 20
+    funlen:
+      lines: 80
+      statements: 45
+      ignore-comments: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    generated: strict
+    rules:
+      - path: _test\.go
+        linters: [cyclop, dupl, errcheck, forcetypeassert, funlen, gocognit, gosec, unparam]
+      # A test tool that forges patches on purpose.
+      - path: ^hack/
+        linters: [errcheck]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes: [github.com/sozercan/copacabana]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

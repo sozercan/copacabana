@@ -28,31 +28,31 @@ func deployment(mu, ms intstr.IntOrString, probe bool) *appsv1.Deployment {
 
 func TestEligibility(t *testing.T) {
 	zero, one := intstr.FromInt32(0), intstr.FromInt32(1)
-	if r := eligibility(deployment(zero, one, true), src); r != "" {
+	if r := unsafeStrategy(deployment(zero, one, true), src); r != "" {
 		t.Errorf("safe deployment rejected: %s", r)
 	}
-	if r := eligibility(deployment(one, one, true), src); r == "" {
+	if r := unsafeStrategy(deployment(one, one, true), src); r == "" {
 		t.Error("maxUnavailable 1 accepted")
 	}
-	if r := eligibility(deployment(zero, zero, true), src); r == "" {
+	if r := unsafeStrategy(deployment(zero, zero, true), src); r == "" {
 		t.Error("maxSurge 0 accepted")
 	}
-	if r := eligibility(deployment(zero, one, false), src); r == "" {
+	if r := unsafeStrategy(deployment(zero, one, false), src); r == "" {
 		t.Error("missing readiness probe accepted")
 	}
 	d := deployment(zero, one, true)
 	d.Spec.Strategy = appsv1.DeploymentStrategy{} // defaults: 25%/25% of 2 -> maxUnavailable rounds down to 0, surge up to 1
-	if r := eligibility(d, src); r != "" {
+	if r := unsafeStrategy(d, src); r != "" {
 		t.Errorf("default strategy with 2 replicas rejected: %s", r)
 	}
 }
 
-func TestUsesSource(t *testing.T) {
+func TestUses(t *testing.T) {
 	spec := &corev1.PodSpec{Containers: []corev1.Container{{Image: "docker.io/library/nginx:1.25.3"}}}
-	if !usesSource(spec, src) {
+	if !uses(spec, src) {
 		t.Error("alias not matched")
 	}
-	if usesSource(spec, "index.docker.io/library/nginx:1.25.4") {
+	if uses(spec, "index.docker.io/library/nginx:1.25.4") {
 		t.Error("different tag matched")
 	}
 }
@@ -73,21 +73,26 @@ func TestSwapListRebuild(t *testing.T) {
 }
 
 func TestRepoKeyAndBaseline(t *testing.T) {
-	if got := RepoKey("index.docker.io/library/nginx"); got != "docker.io/library/nginx" {
+	if got := repoKey("index.docker.io/library/nginx"); got != "docker.io/library/nginx" {
 		t.Errorf("RepoKey = %s", got)
 	}
-	if got := RepoKey("kind-registry:5000/library/nginx"); got != "kind-registry-5000/library/nginx" {
+	if got := repoKey("kind-registry:5000/library/nginx"); got != "kind-registry-5000/library/nginx" {
 		t.Errorf("RepoKey = %s", got)
 	}
-	pb := &v1alpha1.PatchBuild{
-		Spec:   v1alpha1.PatchBuildSpec{Baseline: &v1alpha1.PatchRef{Platforms: []v1alpha1.PlatformPatch{{Platform: "linux/amd64", RemainingFixable: 2}}}},
-		Status: v1alpha1.PatchBuildStatus{Platforms: []v1alpha1.PlatformBuild{{Platform: "linux/amd64", BaselineFixable: ptr.To(2)}}},
+	for found, want := range map[int]v1alpha1.BuildPhase{2: v1alpha1.BuildNothingToFix, 3: v1alpha1.BuildScanningSource} {
+		pb := &v1alpha1.PatchBuild{
+			Spec: v1alpha1.PatchBuildSpec{Baseline: &v1alpha1.PatchRef{Platforms: []v1alpha1.PlatformPatch{{Platform: "linux/amd64", RemainingFixable: 2}}}},
+			Status: v1alpha1.PatchBuildStatus{Phase: v1alpha1.BuildScanningBaseline,
+				Platforms: []v1alpha1.PlatformBuild{{Platform: "linux/amd64", BaselineFixable: &found}}},
+		}
+		if newPass(newController(t)).nextPhase(pb); pb.Status.Phase != want {
+			t.Errorf("%d fixable, 2 when verified: %s, want %s", found, pb.Status.Phase, want)
+		}
 	}
-	if baselineNeedsBuild(pb) {
-		t.Error("rebuild requested with no new fixes")
-	}
-	pb.Status.Platforms[0].BaselineFixable = ptr.To(3)
-	if !baselineNeedsBuild(pb) {
-		t.Error("no rebuild with a new fix")
+	// A platform the current patch doesn't cover needs a build.
+	pb := &v1alpha1.PatchBuild{Spec: v1alpha1.PatchBuildSpec{Baseline: &v1alpha1.PatchRef{}}}
+	pb.Status.Phase, pb.Status.Platforms = v1alpha1.BuildScanningBaseline, []v1alpha1.PlatformBuild{{Platform: "linux/arm64"}}
+	if newPass(newController(t)).nextPhase(pb); pb.Status.Phase != v1alpha1.BuildScanningSource {
+		t.Errorf("uncovered platform: %s", pb.Status.Phase)
 	}
 }

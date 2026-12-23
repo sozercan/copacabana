@@ -25,7 +25,7 @@ func TestPublic(t *testing.T) {
 	}
 	d, _ := img.Digest()
 	host := strings.TrimPrefix(direct.URL, "http://")
-	if err := New([]string{host}).WriteImage(ctx, host+"/team/app@"+d.String(), img); err != nil {
+	if err := New(host).Push(ctx, host+"/team/app@"+d.String(), img); err != nil {
 		t.Fatal(err)
 	}
 
@@ -51,7 +51,7 @@ func TestPublic(t *testing.T) {
 			}))
 			defer srv.Close()
 			host := strings.TrimPrefix(srv.URL, "http://")
-			public, err := New([]string{host}).Public(ctx, host+"/team/app@"+d.String())
+			public, err := New(host).Public(ctx, host+"/team/app@"+d.String())
 			if public != tc.public || (err != nil) != tc.wantErr {
 				t.Fatalf("Public = %v, %v; want %v, err=%v", public, err, tc.public, tc.wantErr)
 			}

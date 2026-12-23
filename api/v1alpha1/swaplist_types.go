@@ -1,6 +1,9 @@
 package v1alpha1
 
 import (
+	"slices"
+	"strings"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -73,31 +76,62 @@ type SwapListList struct {
 	Items           []SwapList `json:"items"`
 }
 
+// maxOlder limits how many selections before Previous an entry keeps.
+const maxOlder = 3
+
 // Entry returns the entry for a canonical source, or nil.
 func (s *SwapList) Entry(source string) *SwapEntry {
-	for i := range s.Spec.Entries {
-		if s.Spec.Entries[i].Source == source {
-			return &s.Spec.Entries[i]
-		}
+	if i := slices.IndexFunc(s.Spec.Entries, func(e SwapEntry) bool { return e.Source == source }); i >= 0 {
+		return &s.Spec.Entries[i]
 	}
 	return nil
 }
 
 // RebuildImages recomputes spec.images from the entries.
 func (s *SwapList) RebuildImages() {
-	images := map[string]string{}
+	s.Spec.Images = map[string]string{}
 	for _, e := range s.Spec.Entries {
-		target := e.Fallback
-		if e.Selected != nil {
-			target = e.Selected.Ref
-		}
 		for _, a := range e.Aliases {
-			images[a] = target
+			s.Spec.Images[a] = e.Target()
 		}
 	}
-	s.Spec.Images = images
 }
 
-func init() {
-	SchemeBuilder.Register(&SwapList{}, &SwapListList{})
+// Target is the image that admission applies for the entry.
+func (e *SwapEntry) Target() string {
+	if e.Selected != nil {
+		return e.Selected.Ref
+	}
+	return e.Fallback
+}
+
+// Selects reports whether the entry selects the patch with this digest.
+func (e *SwapEntry) Selects(digest string) bool {
+	return e != nil && e.Selected != nil && e.Selected.Digest == digest
+}
+
+// Select selects a patch of the source at repository@sourceDigest, and remembers the selection it replaces. The
+// source is kept with it: if the tag has moved since, going back must go back to the old content.
+func (e *SwapEntry) Select(patch PatchRef, repository, sourceDigest string) {
+	if e.SourceDigest != "" && !e.Selects(patch.Digest) {
+		if e.PreviousSourceDigest != "" {
+			e.Older = append([]SwapTarget{{Patch: e.Previous, SourceDigest: e.PreviousSourceDigest}}, e.Older...)
+			e.Older = e.Older[:min(len(e.Older), maxOlder)]
+		}
+		e.Previous, e.PreviousSourceDigest = e.Selected, e.SourceDigest
+	}
+	e.Selected, e.SourceDigest, e.Fallback = &patch, sourceDigest, repository+"@"+sourceDigest
+}
+
+// GoBack undoes the last Select. The oldest selection goes back to the source itself.
+func (e *SwapEntry) GoBack() {
+	if e.PreviousSourceDigest != "" {
+		repository, _, _ := strings.Cut(e.Fallback, "@")
+		e.SourceDigest, e.Fallback = e.PreviousSourceDigest, repository+"@"+e.PreviousSourceDigest
+	}
+	e.Selected, e.Previous, e.PreviousSourceDigest = e.Previous, nil, ""
+	if len(e.Older) > 0 { // so this selection can be undone as well
+		e.Previous, e.PreviousSourceDigest = e.Older[0].Patch, e.Older[0].SourceDigest
+		e.Older = e.Older[1:]
+	}
 }

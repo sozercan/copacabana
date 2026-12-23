@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -24,106 +25,105 @@ import (
 	"github.com/sozercan/copacabana/api/v1alpha1"
 )
 
-// Media and artifact types used for the artifacts this project writes.
-const (
-	EmptyConfigMediaType = "application/vnd.oci.empty.v1+json"
+// EmptyConfigMediaType is the config of the artifacts this project writes.
+const EmptyConfigMediaType = "application/vnd.oci.empty.v1+json"
 
-	ArtifactTypeReport      = "application/vnd.copa.trivy-report.v1+json"
-	ArtifactTypeVEX         = "application/vnd.openvex.v1+json"
-	ArtifactTypeAttestation = "application/vnd.copa.patch-attestation.v1+dsse"
+// Kind is a kind of artifact this project writes: its artifact type and the media type of its one blob.
+type Kind struct {
+	ArtifactType string
+	MediaType    types.MediaType
+	// limit is the largest blob FetchArtifact reads. The controller reads attestations, with little memory and before
+	// anything about them is trusted. Jobs read reports and VEX documents, which can list thousands of findings.
+	limit int64
+}
 
-	MediaTypeReport = "application/vnd.aquasec.trivy.report.v1+json"
-	MediaTypeVEX    = "application/vnd.openvex.v1+json"
-	MediaTypeDSSE   = "application/vnd.dsse.envelope.v1+json"
-)
-
-// Size limits for FetchArtifact. The controller reads attestations, with little memory. Jobs read reports and VEX
-// documents, which can list thousands of findings.
-const (
-	MaxAttestation = 8 << 20
-	MaxReport      = 512 << 20
+// The kinds of artifacts.
+var (
+	Report      = Kind{"application/vnd.copa.trivy-report.v1+json", "application/vnd.aquasec.trivy.report.v1+json", 512 << 20}
+	VEX         = Kind{"application/vnd.openvex.v1+json", "application/vnd.openvex.v1+json", 512 << 20}
+	Attestation = Kind{"application/vnd.copa.patch-attestation.v1+dsse", "application/vnd.dsse.envelope.v1+json", 8 << 20}
 )
 
 // Client talks to registries. Hosts listed as insecure are reached over plain HTTP.
 type Client struct {
-	insecure map[string]bool
-	keychain authn.Keychain
+	insecure []string
 }
 
-// New returns a client. insecure lists registry hosts (host:port) to reach over plain HTTP.
-func New(insecure []string) *Client {
-	m := map[string]bool{}
-	for _, h := range insecure {
-		if h = strings.TrimSpace(h); h != "" {
-			m[h] = true
-		}
-	}
-	return &Client{insecure: m, keychain: authn.DefaultKeychain}
+// New returns a client. insecure lists registry hosts (host:port) to reach over plain HTTP, separated by commas.
+func New(insecure string) *Client {
+	return &Client{insecure: strings.FieldsFunc(insecure, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })}
 }
 
-func (c *Client) opts(ctx context.Context) []remote.Option {
-	return []remote.Option{remote.WithContext(ctx), remote.WithAuthFromKeychain(c.keychain)}
+// Insecure reports whether a reference is on a registry that's configured for plain HTTP.
+func (c *Client) Insecure(ref string) bool {
+	host, _, ok := strings.Cut(ref, "/")
+	return ok && slices.Contains(c.insecure, host)
 }
 
-// Insecure reports whether a registry host is configured for plain HTTP.
-func (c *Client) Insecure(host string) bool { return c.insecure[host] }
-
-// ParseRef parses a reference, allowing plain HTTP for configured hosts.
-func (c *Client) ParseRef(s string) (name.Reference, error) {
-	ref, err := name.ParseReference(s)
-	if err != nil {
-		return nil, err
+func (c *Client) nameOptions(ref string) []name.Option {
+	if c.Insecure(ref) {
+		return []name.Option{name.Insecure}
 	}
-	if c.insecure[ref.Context().RegistryStr()] {
-		return name.ParseReference(s, name.Insecure)
-	}
-	return ref, nil
+	return nil
 }
 
-// ParseRepo parses a repository, allowing plain HTTP for configured hosts.
-func (c *Client) ParseRepo(s string) (name.Repository, error) {
-	repo, err := name.NewRepository(s)
-	if err != nil {
-		return name.Repository{}, err
-	}
-	if c.insecure[repo.RegistryStr()] {
-		return name.NewRepository(s, name.Insecure)
-	}
-	return repo, nil
+func options(ctx context.Context) []remote.Option {
+	return []remote.Option{remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain)}
+}
+
+func hasStatus(err error, codes ...int) bool {
+	terr, ok := errors.AsType[*transport.Error](err)
+	return ok && slices.Contains(codes, terr.StatusCode)
 }
 
 // IsNotFound reports whether err is a registry 404.
-func IsNotFound(err error) bool {
-	var terr *transport.Error
-	if errors.As(err, &terr) {
-		return terr.StatusCode == http.StatusNotFound
+func IsNotFound(err error) bool { return hasStatus(err, http.StatusNotFound) }
+
+// Get fetches a descriptor.
+func (c *Client) Get(ctx context.Context, ref string) (*remote.Descriptor, error) {
+	r, err := name.ParseReference(ref, c.nameOptions(ref)...)
+	if err != nil {
+		return nil, err
 	}
-	return false
+	return remote.Get(r, options(ctx)...)
+}
+
+// Image fetches an image.
+func (c *Client) Image(ctx context.Context, ref string) (v1.Image, error) {
+	desc, err := c.Get(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return desc.Image()
+}
+
+// Push writes an image or index to ref, with everything it refers to.
+func (c *Client) Push(ctx context.Context, ref string, content remote.Taggable) error {
+	r, err := name.ParseReference(ref, c.nameOptions(ref)...)
+	if err != nil {
+		return err
+	}
+	return remote.Push(r, content, options(ctx)...)
 }
 
 // Public reports whether ref can be read without credentials. Call it after the reference resolved with
 // credentials: a 401, 403 or 404 then means the content is private (some registries hide private repositories
 // behind a 404). Other failures, such as rate limits, are returned as errors.
 func (c *Client) Public(ctx context.Context, ref string) (bool, error) {
-	r, err := c.ParseRef(ref)
+	r, err := name.ParseReference(ref, c.nameOptions(ref)...)
 	if err != nil {
 		return false, err
 	}
 	_, err = remote.Head(r, remote.WithContext(ctx), remote.WithAuth(authn.Anonymous))
-	var terr *transport.Error
-	if errors.As(err, &terr) {
-		switch terr.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-			return false, nil
-		}
+	if hasStatus(err, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound) {
+		return false, nil
 	}
 	return err == nil, err
 }
 
 // Resolved is a reference resolved to content.
 type Resolved struct {
-	Digest    string
-	MediaType types.MediaType
+	Digest string
 	// Platforms are the platform manifests that match the wanted platforms.
 	Platforms []v1alpha1.PlatformDigest
 	// Available lists every real platform in the source, wanted or not.
@@ -132,35 +132,36 @@ type Resolved struct {
 
 // Resolve resolves a reference to its digest and the manifest digests of the wanted platforms.
 func (c *Client) Resolve(ctx context.Context, ref string, want []string) (*Resolved, error) {
-	r, err := c.ParseRef(ref)
-	if err != nil {
-		return nil, err
-	}
-	desc, err := remote.Get(r, c.opts(ctx)...)
+	desc, err := c.Get(ctx, ref)
 	if err != nil {
 		return nil, fmt.Errorf("resolving %s: %w", ref, err)
 	}
-	out := &Resolved{Digest: desc.Digest.String(), MediaType: desc.MediaType}
+	manifests, err := platformManifests(desc)
+	if err != nil {
+		return nil, err
+	}
+	out := &Resolved{Digest: desc.Digest.String()}
+	for _, m := range manifests {
+		if m.Platform == nil || m.Platform.OS == "unknown" {
+			continue // attestation manifests and similar
+		}
+		p := PlatformString(m.Platform)
+		out.Available = append(out.Available, p)
+		if slices.Contains(want, p) {
+			out.Platforms = append(out.Platforms, v1alpha1.PlatformDigest{Platform: p, Digest: m.Digest.String()})
+		}
+	}
+	return out, nil
+}
+
+// platformManifests lists an index's manifests, or an image as if it were in an index.
+func platformManifests(desc *remote.Descriptor) ([]v1.Descriptor, error) {
 	if desc.MediaType.IsIndex() {
-		idx, err := desc.ImageIndex()
+		im, err := v1.ParseIndexManifest(bytes.NewReader(desc.Manifest))
 		if err != nil {
 			return nil, err
 		}
-		im, err := idx.IndexManifest()
-		if err != nil {
-			return nil, err
-		}
-		for _, m := range im.Manifests {
-			if m.Platform == nil || m.Platform.OS == "unknown" {
-				continue // attestation manifests and similar
-			}
-			p := PlatformString(m.Platform)
-			out.Available = append(out.Available, p)
-			if slices.Contains(want, p) {
-				out.Platforms = append(out.Platforms, v1alpha1.PlatformDigest{Platform: p, Digest: m.Digest.String()})
-			}
-		}
-		return out, nil
+		return im.Manifests, nil
 	}
 	img, err := desc.Image()
 	if err != nil {
@@ -170,20 +171,15 @@ func (c *Client) Resolve(ctx context.Context, ref string, want []string) (*Resol
 	if err != nil {
 		return nil, err
 	}
-	p := PlatformString(&v1.Platform{OS: cfg.OS, Architecture: cfg.Architecture, Variant: cfg.Variant})
-	out.Available = []string{p}
-	if slices.Contains(want, p) {
-		out.Platforms = []v1alpha1.PlatformDigest{{Platform: p, Digest: desc.Digest.String()}}
-	}
-	return out, nil
+	return []v1.Descriptor{{Digest: desc.Digest, Platform: &v1.Platform{OS: cfg.OS, Architecture: cfg.Architecture, Variant: cfg.Variant}}}, nil
 }
 
 // PlatformString formats a platform as os/arch[/variant]. Default variants are dropped the way containerd
 // normalizes them, so an index entry for arm64/v8 matches a configured linux/arm64.
 func PlatformString(p *v1.Platform) string {
-	s := p.OS + "/" + p.Architecture
-	if p.Variant != "" && !(p.Architecture == "arm64" && p.Variant == "v8") {
-		s += "/" + p.Variant
+	s := strings.TrimSuffix(p.OS+"/"+p.Architecture+"/"+p.Variant, "/")
+	if p.Architecture == "arm64" {
+		return strings.TrimSuffix(s, "/v8")
 	}
 	return s
 }
@@ -194,114 +190,47 @@ func ParsePlatform(s string) (*v1.Platform, error) {
 	if len(parts) < 2 || len(parts) > 3 {
 		return nil, fmt.Errorf("invalid platform %q", s)
 	}
-	p := &v1.Platform{OS: parts[0], Architecture: parts[1]}
-	if len(parts) == 3 {
-		p.Variant = parts[2]
-	}
-	return p, nil
+	return &v1.Platform{OS: parts[0], Architecture: parts[1], Variant: strings.Join(parts[2:], "")}, nil
 }
 
 // ListTags lists the tags in a repository. A missing repository has no tags.
 func (c *Client) ListTags(ctx context.Context, repo string) ([]string, error) {
-	r, err := c.ParseRepo(repo)
+	r, err := name.NewRepository(repo, c.nameOptions(repo)...)
 	if err != nil {
 		return nil, err
 	}
-	tags, err := remote.List(r, c.opts(ctx)...)
+	tags, err := remote.List(r, options(ctx)...)
+	unknown := func(d transport.Diagnostic) bool { return d.Code == transport.NameUnknownErrorCode }
+	if terr, ok := errors.AsType[*transport.Error](err); ok && (IsNotFound(err) || slices.ContainsFunc(terr.Errors, unknown)) {
+		return nil, nil
+	}
 	if err != nil {
-		if IsNotFound(err) {
-			return nil, nil
-		}
-		var terr *transport.Error
-		if errors.As(err, &terr) && slices.ContainsFunc(terr.Errors, func(d transport.Diagnostic) bool { return d.Code == transport.NameUnknownErrorCode }) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("listing tags of %s: %w", repo, err)
 	}
 	return tags, nil
 }
 
-// Get fetches a descriptor.
-func (c *Client) Get(ctx context.Context, ref string) (*remote.Descriptor, error) {
-	r, err := c.ParseRef(ref)
-	if err != nil {
-		return nil, err
-	}
-	return remote.Get(r, c.opts(ctx)...)
-}
+type rawManifest []byte
 
-// Image fetches an image.
-func (c *Client) Image(ctx context.Context, ref string) (v1.Image, error) {
-	r, err := c.ParseRef(ref)
-	if err != nil {
-		return nil, err
-	}
-	return remote.Image(r, c.opts(ctx)...)
-}
-
-// WriteImage writes an image to ref, mounting blobs from the same registry where possible.
-func (c *Client) WriteImage(ctx context.Context, ref string, img v1.Image) error {
-	r, err := c.ParseRef(ref)
-	if err != nil {
-		return err
-	}
-	return remote.Write(r, img, c.opts(ctx)...)
-}
-
-// WriteIndex writes an index to ref.
-func (c *Client) WriteIndex(ctx context.Context, ref string, idx v1.ImageIndex) error {
-	r, err := c.ParseRef(ref)
-	if err != nil {
-		return err
-	}
-	return remote.WriteIndex(r, idx, c.opts(ctx)...)
-}
-
-type artifactManifest struct {
-	SchemaVersion int               `json:"schemaVersion"`
-	MediaType     types.MediaType   `json:"mediaType"`
-	ArtifactType  string            `json:"artifactType"`
-	Config        v1.Descriptor     `json:"config"`
-	Layers        []v1.Descriptor   `json:"layers"`
-	Subject       *v1.Descriptor    `json:"subject,omitempty"`
-	Annotations   map[string]string `json:"annotations,omitempty"`
-}
-
-type rawManifest struct {
-	raw []byte
-	mt  types.MediaType
-}
-
-func (r rawManifest) RawManifest() ([]byte, error)        { return r.raw, nil }
-func (r rawManifest) MediaType() (types.MediaType, error) { return r.mt, nil }
+func (r rawManifest) RawManifest() ([]byte, error)        { return r, nil }
+func (r rawManifest) MediaType() (types.MediaType, error) { return types.OCIManifestSchema1, nil }
 
 // PushArtifact pushes a single-blob OCI artifact to repo and returns its pinned reference.
-// If subject is set, the artifact is a referrer of that manifest. If tag is set, the artifact is also tagged.
-func (c *Client) PushArtifact(ctx context.Context, repo, artifactType, mediaType string, data []byte,
-	subject *v1.Descriptor, annotations map[string]string, tag string,
-) (string, error) {
-	r, err := c.ParseRepo(repo)
+// If subject is set, the artifact is a referrer of that manifest.
+func (c *Client) PushArtifact(ctx context.Context, repo string, kind Kind, data []byte, subject *v1.Descriptor, annotations map[string]string) (string, error) {
+	r, err := name.NewRepository(repo, c.nameOptions(repo)...)
 	if err != nil {
 		return "", err
 	}
-	cfg := static.NewLayer([]byte("{}"), EmptyConfigMediaType)
-	blob := static.NewLayer(data, types.MediaType(mediaType))
-	for _, l := range []v1.Layer{cfg, blob} {
-		if err := remote.WriteLayer(r, l, c.opts(ctx)...); err != nil {
-			return "", fmt.Errorf("uploading blob to %s: %w", repo, err)
-		}
+	m := v1.Manifest{SchemaVersion: 2, MediaType: types.OCIManifestSchema1, ArtifactType: kind.ArtifactType, Subject: subject, Annotations: annotations}
+	if m.Config, err = upload(ctx, r, []byte("{}"), EmptyConfigMediaType); err != nil {
+		return "", err
 	}
-	cfgDigest, _ := cfg.Digest()
-	blobDigest, _ := blob.Digest()
-	m := artifactManifest{
-		SchemaVersion: 2,
-		MediaType:     types.OCIManifestSchema1,
-		ArtifactType:  artifactType,
-		Config:        v1.Descriptor{MediaType: EmptyConfigMediaType, Digest: cfgDigest, Size: 2},
-		Layers:        []v1.Descriptor{{MediaType: types.MediaType(mediaType), Digest: blobDigest, Size: int64(len(data))}},
-		Subject:       subject,
-		Annotations:   annotations,
+	blob, err := upload(ctx, r, data, kind.MediaType)
+	if err != nil {
+		return "", err
 	}
+	m.Layers = []v1.Descriptor{blob}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return "", err
@@ -310,65 +239,63 @@ func (c *Client) PushArtifact(ctx context.Context, repo, artifactType, mediaType
 	if err != nil {
 		return "", err
 	}
-	target := name.Reference(r.Digest(digest.String()))
-	if tag != "" {
-		target = r.Tag(tag)
-	}
-	if err := remote.Put(target, rawManifest{raw: raw, mt: types.OCIManifestSchema1}, c.opts(ctx)...); err != nil {
+	target := r.Digest(digest.String())
+	if err := remote.Put(target, rawManifest(raw), options(ctx)...); err != nil {
 		return "", fmt.Errorf("pushing artifact to %s: %w", repo, err)
 	}
-	return r.Name() + "@" + digest.String(), nil
+	return target.Name(), nil
 }
 
-// FetchArtifact returns the first blob of an artifact.
-//
-// It fails if the blob is larger than limit: some artifacts are read before anything about them is trusted.
-func (c *Client) FetchArtifact(ctx context.Context, ref string, limit int64) ([]byte, error) {
-	r, err := c.ParseRef(ref)
+func upload(ctx context.Context, repo name.Repository, data []byte, mt types.MediaType) (v1.Descriptor, error) {
+	blob := static.NewLayer(data, mt)
+	if err := remote.WriteLayer(repo, blob, options(ctx)...); err != nil {
+		return v1.Descriptor{}, fmt.Errorf("uploading blob to %s: %w", repo, err)
+	}
+	digest, err := blob.Digest()
+	return v1.Descriptor{MediaType: mt, Digest: digest, Size: int64(len(data))}, err
+}
+
+// FetchArtifact returns the blob of an artifact, which must be named by digest. It fails if the blob is larger than its kind allows.
+func (c *Client) FetchArtifact(ctx context.Context, ref string, kind Kind) ([]byte, error) {
+	pinned, err := name.NewDigest(ref, c.nameOptions(ref)...)
 	if err != nil {
 		return nil, err
 	}
-	desc, err := remote.Get(r, c.opts(ctx)...)
+	desc, err := c.Get(ctx, ref)
 	if err != nil {
 		return nil, fmt.Errorf("fetching artifact %s: %w", ref, err)
 	}
-	var m artifactManifest
-	if err := json.Unmarshal(desc.Manifest, &m); err != nil {
+	m, err := v1.ParseManifest(bytes.NewReader(desc.Manifest))
+	if err != nil {
 		return nil, err
 	}
 	if len(m.Layers) == 0 {
 		return nil, fmt.Errorf("artifact %s has no blobs", ref)
 	}
-	layer, err := remote.Layer(r.Context().Digest(m.Layers[0].Digest.String()), c.opts(ctx)...)
+	// Not through desc.Image(), whose layers also follow URLs in the manifest, which can't be trusted yet.
+	layer, err := remote.Layer(pinned.Context().Digest(m.Layers[0].Digest.String()), options(ctx)...)
 	if err != nil {
 		return nil, err
 	}
-	rc, err := layer.Compressed()
+	blob, err := layer.Compressed()
 	if err != nil {
 		return nil, err
 	}
-	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
-	if err != nil {
-		return nil, err
+	defer func() { _ = blob.Close() }()
+	data, err := io.ReadAll(io.LimitReader(blob, kind.limit+1))
+	if err == nil && int64(len(data)) > kind.limit {
+		return nil, fmt.Errorf("artifact %s is larger than %d bytes", ref, kind.limit)
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("artifact %s is larger than %d bytes", ref, limit)
-	}
-	return data, nil
+	return data, err
 }
 
-// Referrers lists referrers of a pinned manifest with the given artifact type.
-func (c *Client) Referrers(ctx context.Context, pinned, artifactType string) ([]v1.Descriptor, error) {
-	r, err := c.ParseRef(pinned)
+// Referrers returns the pinned references of the artifacts of a kind that refer to a pinned manifest.
+func (c *Client) Referrers(ctx context.Context, pinned string, kind Kind) ([]string, error) {
+	d, err := name.NewDigest(pinned, c.nameOptions(pinned)...)
 	if err != nil {
 		return nil, err
 	}
-	d, ok := r.(name.Digest)
-	if !ok {
-		return nil, fmt.Errorf("referrers need a digest reference, got %s", pinned)
-	}
-	idx, err := remote.Referrers(d, c.opts(ctx)...)
+	idx, err := remote.Referrers(d, options(ctx)...)
 	if err != nil {
 		return nil, fmt.Errorf("listing referrers of %s: %w", pinned, err)
 	}
@@ -376,10 +303,10 @@ func (c *Client) Referrers(ctx context.Context, pinned, artifactType string) ([]
 	if err != nil {
 		return nil, err
 	}
-	var out []v1.Descriptor
+	var out []string
 	for _, m := range im.Manifests {
-		if artifactType == "" || m.ArtifactType == artifactType {
-			out = append(out, m)
+		if m.ArtifactType == kind.ArtifactType {
+			out = append(out, d.Context().Digest(m.Digest.String()).Name())
 		}
 	}
 	return out, nil

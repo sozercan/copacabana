@@ -1,539 +1,355 @@
 package controller
 
 import (
-	"context"
+	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
+	"github.com/sozercan/copacabana/internal/imageref"
 	"github.com/sozercan/copacabana/internal/worker"
 )
-
-// PatchBuildReconciler drives a PatchBuild through scan, build and verify Jobs.
-type PatchBuildReconciler struct {
-	client.Client
-	Config   *Config
-	Recorder events.EventRecorder
-
-	// publishing holds, per patched repository and tag base, the build allowed to verify and publish. The
-	// verify Job picks the next free revision tag, so two builds publishing under the same tag base at once
-	// (a tag moved while its old digest was still building) could pick the same revision and overwrite each
-	// other's tag.
-	mu         sync.Mutex
-	publishing map[string]string
-}
-
-// SetupWithManager registers the reconciler. Jobs live in two namespaces, so they're linked by label, not owner.
-func (r *PatchBuildReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.PatchBuild{}).
-		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
-			if n := o.GetLabels()[v1alpha1.LabelPatchBuild]; n != "" {
-				return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: r.Config.BuilderNamespace, Name: n}}}
-			}
-			return nil
-		})).
-		WithOptions(controllerOptions(4)).
-		Complete(r)
-}
-
-// jobOutcome is the state of a step's Job.
-type jobOutcome struct {
-	done, failed bool
-	message      string
-	// waiting explains why a running Job isn't making progress, such as a pod that can't be scheduled.
-	waiting string
-}
-
-// Reconcile advances one PatchBuild.
-func (r *PatchBuildReconciler) Reconcile(ctx context.Context, req reconcile.Request) (ctrl.Result, error) {
-	var pb v1alpha1.PatchBuild
-	if err := r.Get(ctx, req.NamespacedName, &pb); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
-	if pb.Status.Phase.Terminal() {
-		return ctrl.Result{}, nil
-	}
-	orig := pb.DeepCopy()
-	res, err := r.step(ctx, &pb)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if pb.Status.Phase != orig.Status.Phase {
-		logf.FromContext(ctx).Info("build phase", "build", pb.Name, "phase", pb.Status.Phase, "message", pb.Status.Message)
-		if pb.Status.Phase.Terminal() {
-			pb.Status.CompletionTime = ptr.To(metav1.Now())
-			buildsTotal.WithLabelValues(string(pb.Status.Phase)).Inc()
-			evType := corev1.EventTypeNormal
-			if pb.Status.Phase == v1alpha1.BuildFailed {
-				evType = corev1.EventTypeWarning
-			}
-			r.Recorder.Eventf(&pb, nil, evType, string(pb.Status.Phase), "Build", "%s", pb.Status.Message)
-		}
-	}
-	if err := r.Status().Patch(ctx, &pb, client.MergeFrom(orig)); err != nil {
-		return ctrl.Result{}, err
-	}
-	return res, nil
-}
-
-func (r *PatchBuildReconciler) step(ctx context.Context, pb *v1alpha1.PatchBuild) (ctrl.Result, error) {
-	wait := ctrl.Result{RequeueAfter: 15 * time.Second}
-	if r.Config.Mode == ModeReportOnly && (pb.Status.Phase == v1alpha1.BuildBuilding || pb.Status.Phase == v1alpha1.BuildVerifying) {
-		running, published, err := r.stopJobs(ctx, pb)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if running {
-			pb.Status.Message = "stopping: the controller now runs in report-only mode"
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-		}
-		if !published {
-			pb.Status.Phase = v1alpha1.BuildScanned
-			pb.Status.Message = "stopped before publishing: the controller now runs in report-only mode"
-			return ctrl.Result{}, nil
-		}
-		// The verify Job finished before the mode changed. Record what it did.
-	}
-	switch pb.Status.Phase {
-	case "", v1alpha1.BuildPending:
-		pb.Status.Platforms = nil
-		for _, p := range pb.Spec.Platforms {
-			pb.Status.Platforms = append(pb.Status.Platforms, v1alpha1.PlatformBuild{Platform: p.Platform, SourceDigest: p.Digest})
-		}
-		pb.Status.Phase = v1alpha1.BuildScanningSource
-		pb.Status.Message = "scanning source"
-		if pb.Spec.Baseline != nil {
-			pb.Status.Phase = v1alpha1.BuildScanningBaseline
-			pb.Status.Message = "rescanning current patch " + pb.Spec.Baseline.Tag
-		}
-		return ctrl.Result{Requeue: true}, nil
-
-	case v1alpha1.BuildScanningBaseline:
-		patchedRepo := r.Config.PatchedRepository(pb.Spec.Repository)
-		done := true
-		for i := range pb.Status.Platforms {
-			p := &pb.Status.Platforms[i]
-			if p.BaselineFixable != nil {
-				continue
-			}
-			pd := baselineDigest(pb.Spec.Baseline, p.Platform)
-			if pd == "" {
-				p.BaselineFixable = ptr.To(-1) // current patch doesn't cover this platform
-				continue
-			}
-			out, err := r.runJob(ctx, r.scanJob(pb, "rescan", p.Platform, patchedRepo+"@"+pd, ""))
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			switch {
-			case out.failed:
-				return r.fail(pb, "scan", out.message)
-			case out.done:
-				var sr worker.ScanResult
-				if err := json.Unmarshal([]byte(out.message), &sr); err != nil {
-					return r.fail(pb, "scan", "unreadable scan result: "+out.message)
-				}
-				p.BaselineFixable = ptr.To(sr.Fixable)
-			default:
-				done = false
-				if out.waiting != "" {
-					pb.Status.Message = out.waiting
-				}
-			}
-		}
-		if !done {
-			return wait, nil
-		}
-		if !baselineNeedsBuild(pb) {
-			pb.Status.Phase = v1alpha1.BuildNothingToFix
-			pb.Status.Message = "current patch " + pb.Spec.Baseline.Tag + " has no new fixes"
-			return ctrl.Result{}, nil
-		}
-		pb.Status.Phase = v1alpha1.BuildScanningSource
-		pb.Status.Message = "new fixes available; scanning source"
-		return ctrl.Result{Requeue: true}, nil
-
-	case v1alpha1.BuildScanningSource:
-		reportRepo := r.Config.ReportRepository(pb.Spec.Repository)
-		done := true
-		for i := range pb.Status.Platforms {
-			p := &pb.Status.Platforms[i]
-			if p.ReportRef != "" {
-				continue
-			}
-			out, err := r.runJob(ctx, r.scanJob(pb, "scan", p.Platform, pb.Spec.Repository+"@"+p.SourceDigest, reportRepo))
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			switch {
-			case out.failed:
-				return r.fail(pb, "scan", out.message)
-			case out.done:
-				var sr worker.ScanResult
-				if err := json.Unmarshal([]byte(out.message), &sr); err != nil || sr.ReportRef == "" {
-					return r.fail(pb, "scan", "unreadable scan result: "+out.message)
-				}
-				// Zero findings only means "nothing to fix" when there was an OS to assess.
-				if sr.OSFamily == "" {
-					return r.fail(pb, "scan", p.Platform+": no OS packages detected; Copa can only patch OS packages")
-				}
-				p.ReportRef = sr.ReportRef
-				p.Fixable = ptr.To(sr.Fixable)
-			default:
-				done = false
-				if out.waiting != "" {
-					pb.Status.Message = out.waiting
-				}
-			}
-		}
-		if !done {
-			return wait, nil
-		}
-		total := 0
-		for _, p := range pb.Status.Platforms {
-			total += *p.Fixable
-		}
-		switch {
-		case total == 0:
-			pb.Status.Phase = v1alpha1.BuildNothingToFix
-			pb.Status.Message = "no fixable OS vulnerabilities"
-		case pb.Spec.ScanOnly || r.Config.Mode == ModeReportOnly:
-			pb.Status.Phase = v1alpha1.BuildScanned
-			pb.Status.Message = fmt.Sprintf("%d fixable OS vulnerabilities (report-only)", total)
-		default:
-			pb.Status.Phase = v1alpha1.BuildBuilding
-			pb.Status.Message = fmt.Sprintf("patching %d fixable OS vulnerabilities", total)
-		}
-		return ctrl.Result{Requeue: true}, nil
-
-	case v1alpha1.BuildBuilding:
-		stagingRepo := r.Config.StagingRepository(pb.Spec.Repository)
-		done := true
-		for i := range pb.Status.Platforms {
-			p := &pb.Status.Platforms[i]
-			if p.StagedRef != "" {
-				continue
-			}
-			// Copa publishes nothing when there's nothing to update. The verify Job checks that for itself and puts
-			// the source image in the index.
-			if p.Fixable != nil && *p.Fixable == 0 {
-				continue
-			}
-			target := fmt.Sprintf("%s:%s-%s", stagingRepo, pb.Name, platformSlug(p.Platform))
-			out, err := r.runJob(ctx, r.buildJob(pb, p.Platform, pb.Spec.Repository+"@"+p.SourceDigest, p.ReportRef, target))
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			switch {
-			case out.failed:
-				return r.fail(pb, "build", out.message)
-			case out.done:
-				var br worker.BuildResult
-				if err := json.Unmarshal([]byte(out.message), &br); err != nil || br.StagedRef == "" {
-					return r.fail(pb, "build", "unreadable build result: "+out.message)
-				}
-				p.StagedRef = br.StagedRef
-				p.VEXRef = br.VEXRef
-			default:
-				done = false
-				if out.waiting != "" {
-					pb.Status.Message = out.waiting
-				}
-			}
-		}
-		if !done {
-			return wait, nil
-		}
-		pb.Status.Phase = v1alpha1.BuildVerifying
-		pb.Status.Message = "verifying staged images"
-		return ctrl.Result{Requeue: true}, nil
-
-	case v1alpha1.BuildVerifying:
-		ok, err := r.reservePublish(ctx, pb)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if !ok {
-			pb.Status.Message = "waiting for another build of " + TagBase(pb.Spec.Reference) + " to publish"
-			return wait, nil
-		}
-		vs := worker.VerifySpec{
-			PatchBuild:              pb.Name,
-			SourceRepository:        pb.Spec.Repository,
-			SourceDigest:            pb.Spec.SourceDigest,
-			SourceReference:         pb.Spec.Reference,
-			TagBase:                 TagBase(pb.Spec.Reference),
-			PatchedRepository:       r.Config.PatchedRepository(pb.Spec.Repository),
-			AllowNewVulnerabilities: r.Config.AllowNewVulnerabilities,
-		}
-		for _, p := range pb.Status.Platforms {
-			vs.Platforms = append(vs.Platforms, worker.VerifyPlatform{
-				Platform: p.Platform, SourceDigest: p.SourceDigest, StagedRef: p.StagedRef, ReportRef: p.ReportRef, VEXRef: p.VEXRef,
-			})
-		}
-		job, err := r.verifyJob(pb, vs)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		out, err := r.runJob(ctx, job)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		switch {
-		case out.failed:
-			return r.fail(pb, "verify", out.message)
-		case out.done:
-			var vr worker.VerifyResult
-			if err := json.Unmarshal([]byte(out.message), &vr); err != nil || vr.Ref == "" {
-				return r.fail(pb, "verify", "unreadable verify result: "+out.message)
-			}
-			pb.Status.Promoted = &v1alpha1.PatchRef{Ref: vr.Ref, Tag: vr.Tag, Digest: vr.Digest, Revision: vr.Revision, Platforms: vr.Platforms}
-			pb.Status.Phase = v1alpha1.BuildPromoted
-			pb.Status.Message = "promoted " + vr.Tag
-			return ctrl.Result{}, nil
-		}
-		if out.waiting != "" {
-			pb.Status.Message = out.waiting
-		}
-		return wait, nil
-	}
-	return ctrl.Result{}, nil
-}
-
-// stopJobs deletes the unfinished build and verify Jobs of a build. It reports whether any still has pods, and
-// whether the verify Job had already finished. Foreground deletion keeps a Job until its pods are gone, so once
-// nothing is running, nothing can publish anymore.
-func (r *PatchBuildReconciler) stopJobs(ctx context.Context, pb *v1alpha1.PatchBuild) (running, verified bool, err error) {
-	verify := client.ObjectKey{Namespace: r.Config.VerifierNamespace, Name: jobName(pb, "verify", "")}
-	keys := []client.ObjectKey{verify}
-	for _, p := range pb.Status.Platforms {
-		keys = append(keys, client.ObjectKey{Namespace: r.Config.BuilderNamespace, Name: jobName(pb, "build", p.Platform)})
-	}
-	for _, key := range keys {
-		var job batchv1.Job
-		if err := r.Get(ctx, key, &job); apierrors.IsNotFound(err) {
-			continue
-		} else if err != nil {
-			return false, false, err
-		}
-		finished := slices.ContainsFunc(job.Status.Conditions, func(c batchv1.JobCondition) bool {
-			return c.Status == corev1.ConditionTrue && (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed)
-		})
-		switch {
-		case job.DeletionTimestamp != nil:
-			running = true
-		case finished:
-			verified = verified || key == verify
-		default:
-			running = true
-			if err := r.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationForeground)); client.IgnoreNotFound(err) != nil {
-				return false, false, err
-			}
-		}
-	}
-	return running, verified, nil
-}
-
-// reservePublish reports whether pb may run its verify Job now: no other unfinished build holds the
-// publication slot for the same patched repository and tag base. The slot is kept in memory, which is
-// enough with a single leader; after a restart, a build whose verify Job already exists keeps it.
-func (r *PatchBuildReconciler) reservePublish(ctx context.Context, pb *v1alpha1.PatchBuild) (bool, error) {
-	key := r.Config.PatchedRepository(pb.Spec.Repository) + ":" + TagBase(pb.Spec.Reference)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.publishing == nil {
-		r.publishing = map[string]string{}
-	}
-	holder := r.publishing[key]
-	if holder == pb.Name {
-		return true, nil
-	}
-	if holder != "" {
-		var other v1alpha1.PatchBuild
-		err := r.Get(ctx, client.ObjectKey{Namespace: pb.Namespace, Name: holder}, &other)
-		if err == nil && !other.Status.Phase.Terminal() {
-			return false, nil
-		}
-		if err != nil && !apierrors.IsNotFound(err) {
-			return false, err
-		}
-	} else {
-		var builds v1alpha1.PatchBuildList
-		if err := r.List(ctx, &builds, client.InNamespace(pb.Namespace)); err != nil {
-			return false, err
-		}
-		for i := range builds.Items {
-			other := &builds.Items[i]
-			if other.Name == pb.Name || other.Status.Phase != v1alpha1.BuildVerifying ||
-				r.Config.PatchedRepository(other.Spec.Repository)+":"+TagBase(other.Spec.Reference) != key {
-				continue
-			}
-			var job batchv1.Job
-			err := r.Get(ctx, client.ObjectKey{Namespace: r.Config.VerifierNamespace, Name: jobName(other, "verify", "")}, &job)
-			if err == nil {
-				r.publishing[key] = other.Name
-				return false, nil
-			}
-			if !apierrors.IsNotFound(err) {
-				return false, err
-			}
-		}
-	}
-	r.publishing[key] = pb.Name
-	return true, nil
-}
-
-func (r *PatchBuildReconciler) fail(pb *v1alpha1.PatchBuild, stage, msg string) (ctrl.Result, error) {
-	pb.Status.Phase = v1alpha1.BuildFailed
-	pb.Status.FailedStage = stage
-	pb.Status.Message = trimMessage(msg)
-	return ctrl.Result{}, nil
-}
-
-func trimMessage(msg string) string {
-	var e struct {
-		Error string `json:"error"`
-	}
-	if json.Unmarshal([]byte(msg), &e) == nil && e.Error != "" {
-		msg = e.Error
-	}
-	msg = strings.TrimSpace(msg)
-	if len(msg) > 600 { // a tool's output usually ends with the reason
-		msg = msg[:100] + " … " + msg[len(msg)-500:]
-	}
-	return msg
-}
-
-func baselineDigest(b *v1alpha1.PatchRef, platform string) string {
-	if b == nil {
-		return ""
-	}
-	for _, p := range b.Platforms {
-		if p.Platform == platform {
-			return p.PatchedDigest
-		}
-	}
-	return ""
-}
-
-// baselineNeedsBuild reports whether the current patch has more fixable vulnerabilities than it had when verified,
-// meaning new fixes were published since. A patch that couldn't fix everything isn't rebuilt every interval. It
-// compares counts: a new fix that appears just as another finding goes away isn't noticed.
-func baselineNeedsBuild(pb *v1alpha1.PatchBuild) bool {
-	for _, p := range pb.Status.Platforms {
-		if p.BaselineFixable == nil || *p.BaselineFixable < 0 {
-			return true
-		}
-		remaining := 0
-		for _, bp := range pb.Spec.Baseline.Platforms {
-			if bp.Platform == p.Platform {
-				remaining = bp.RemainingFixable
-			}
-		}
-		if *p.BaselineFixable > remaining {
-			return true
-		}
-	}
-	return false
-}
-
-// unschedulable reports a Job pod the scheduler can't place, so a missing builder node shows up in the status
-// instead of looking like a slow scan until the Job deadline.
-func (r *PatchBuildReconciler) unschedulable(ctx context.Context, job *batchv1.Job) string {
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(job.Namespace), client.MatchingLabels{"batch.kubernetes.io/job-name": job.Name}); err != nil {
-		return ""
-	}
-	for _, p := range pods.Items {
-		for _, c := range p.Status.Conditions {
-			if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
-				return fmt.Sprintf("waiting: %s pod can't be scheduled: %s", job.Labels["copa.sh/stage"], c.Message)
-			}
-		}
-	}
-	return ""
-}
-
-// runJob creates the Job if it doesn't exist and reports its outcome, reading the worker's termination message.
-func (r *PatchBuildReconciler) runJob(ctx context.Context, job *batchv1.Job) (jobOutcome, error) {
-	var existing batchv1.Job
-	err := r.Get(ctx, client.ObjectKeyFromObject(job), &existing)
-	if apierrors.IsNotFound(err) {
-		if err := r.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
-			return jobOutcome{}, err
-		}
-		return jobOutcome{}, nil
-	}
-	if err != nil {
-		return jobOutcome{}, err
-	}
-	var complete, failed bool
-	var finished time.Time
-	for _, c := range existing.Status.Conditions {
-		if c.Status != corev1.ConditionTrue {
-			continue
-		}
-		switch c.Type {
-		case batchv1.JobComplete:
-			complete, finished = true, c.LastTransitionTime.Time
-		case batchv1.JobFailed:
-			failed, finished = true, c.LastTransitionTime.Time
-		}
-	}
-	if !complete && !failed {
-		return jobOutcome{waiting: r.unschedulable(ctx, &existing)}, nil
-	}
-	msg, found, err := r.terminationMessage(ctx, &existing)
-	if err != nil {
-		return jobOutcome{}, err
-	}
-	if !found && time.Since(finished) < podCacheGrace {
-		return jobOutcome{waiting: "reading the result of Job " + existing.Name}, nil
-	}
-	if failed && msg == "" {
-		for _, c := range existing.Status.Conditions {
-			if c.Type == batchv1.JobFailed {
-				msg = c.Reason + ": " + c.Message
-			}
-		}
-	}
-	return jobOutcome{done: complete, failed: failed, message: msg}, nil
-}
 
 // podCacheGrace is how long a finished Job's pod may take to show up as finished too. Jobs and pods are cached
 // separately, and a Job past its deadline has no pod at all.
 const podCacheGrace = 30 * time.Second
 
-// terminationMessage returns what the Job's worker reported, and whether its finished container was found.
-func (r *PatchBuildReconciler) terminationMessage(ctx context.Context, job *batchv1.Job) (string, bool, error) {
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(job.Namespace), client.MatchingLabels{"batch.kubernetes.io/job-name": job.Name}); err != nil {
-		return "", false, err
+// jobState is where a Job is: jobRunning, jobSucceeded or jobFailed.
+//
+//sumtype:decl
+type jobState interface{ isJobState() }
+
+type (
+	// jobRunning is a Job that isn't finished. waiting explains why it isn't making progress, if that's known.
+	jobRunning struct{ waiting string }
+	// jobSucceeded is a finished Job and its worker's result.
+	jobSucceeded struct{ result string }
+	// jobFailed is a finished Job and why it failed.
+	jobFailed struct{ reason string }
+)
+
+func (jobRunning) isJobState()   {}
+func (jobSucceeded) isJobState() {}
+func (jobFailed) isJobState()    {}
+
+// task is a Job a build needs now, and what to do with its result.
+type task struct {
+	job  *batchv1.Job
+	save func(result string) error
+}
+
+// errUnreadable means that a worker's result can't be decoded or lacks the reference it's about.
+var errUnreadable = errors.New("unreadable result")
+
+// saveAs decodes a worker's result before saving it.
+func saveAs[R any](save func(R) error) func(string) error {
+	return func(result string) error {
+		var r R
+		if json.Unmarshal([]byte(result), &r) != nil {
+			return errUnreadable
+		}
+		return save(r)
 	}
-	for _, p := range pods.Items {
-		for _, cs := range p.Status.ContainerStatuses {
-			if cs.Name == "worker" && cs.State.Terminated != nil {
-				return strings.TrimSpace(cs.State.Terminated.Message), true, nil
+}
+
+// checkPinned refuses a reference from a worker that isn't pinned by digest in the repository its Job was told to use.
+// Build Jobs run untrusted code: what they name must not change after it's checked, or send the verify Job elsewhere.
+func checkPinned(ref, repository string) error {
+	if ref == "" {
+		return errUnreadable
+	}
+	got, err := imageref.Parse(ref)
+	if err != nil || got.Digest == "" || imageref.Canonical(repository+"@"+got.Digest) != got.Canonical() {
+		return fmt.Errorf("the worker reported %q, which isn't pinned by digest in %s", ref, repository)
+	}
+	return nil
+}
+
+// checkBuild checks what a build Job reports. It has no VEX document if the source had nothing to fix.
+func checkBuild(r worker.BuildResult, staging string) error {
+	if err := checkPinned(r.StagedRef, staging); err != nil || r.VEXRef == "" {
+		return err
+	}
+	return checkPinned(r.VEXRef, staging)
+}
+
+func setBuildPhase(pb *v1alpha1.PatchBuild, phase v1alpha1.BuildPhase, format string, args ...any) {
+	pb.Status.Phase, pb.Status.Message = phase, fmt.Sprintf(format, args...)
+}
+
+// stepBuild drives a PatchBuild through its scan, build and verify Jobs.
+func (p *pass) stepBuild(pb *v1alpha1.PatchBuild) time.Duration {
+	phase := pb.Status.Phase
+	if phase.Terminal() {
+		return 0
+	}
+	if !p.stoppedForReportOnly(pb) {
+		p.advanceBuild(pb)
+	}
+	if pb.Status.Phase == phase {
+		return 15 * time.Second
+	}
+	if !pb.Status.Phase.Terminal() { // no event for each step
+		p.log("entered phase", "name", pb.Name, "phase", pb.Status.Phase, "message", pb.Status.Message)
+		return time.Second
+	}
+	pb.Status.CompletionTime = new(metav1.Now())
+	announce(p, pb, "Build", pb.Status.Phase, pb.Status.Message, buildsTotal)
+	return 0
+}
+
+// advanceBuild runs the Jobs of the current phase, and moves on when they have finished.
+func (p *pass) advanceBuild(pb *v1alpha1.PatchBuild) {
+	if pb.Status.Phase == v1alpha1.BuildVerifying && p.anotherPublishes(pb) {
+		pb.Status.Message = "waiting for another build of " + tagBase(pb.Spec.Reference) + " to publish"
+		return
+	}
+	running := false
+	for _, t := range p.tasks(pb) {
+		stage, reason := strings.TrimPrefix(t.job.Labels[labelStage], "re"), "" // a rescan is a scan
+		switch state := p.runJob(t.job).(type) {
+		case jobRunning:
+			running = true
+			pb.Status.Message = cmp.Or(state.waiting, pb.Status.Message)
+			continue
+		case jobFailed:
+			reason = state.reason
+		case jobSucceeded:
+			err := t.save(state.result)
+			if errors.Is(err, errUnreadable) {
+				reason = fmt.Sprintf("unreadable %s result: %s", stage, state.result)
+			} else if err != nil {
+				reason = err.Error()
+			}
+		}
+		if reason != "" {
+			pb.Status.FailedStage = stage
+			setBuildPhase(pb, v1alpha1.BuildFailed, "%s", trimMessage(reason))
+			return
+		}
+	}
+	if !running && p.err == nil {
+		p.nextPhase(pb)
+	}
+}
+
+// tasks returns the Jobs that the current phase still needs.
+func (p *pass) tasks(pb *v1alpha1.PatchBuild) (out []task) {
+	if pb.Status.Phase == v1alpha1.BuildVerifying {
+		return []task{{p.verifyJob(pb), saveAs(func(r v1alpha1.PatchRef) error {
+			pb.Status.Promoted = &r
+			return checkPinned(r.Ref, p.config.patchedRepository(pb.Spec.Repository))
+		})}}
+	}
+	for i := range pb.Status.Platforms {
+		b := &pb.Status.Platforms[i]
+		current := pb.Spec.Baseline.Platform(b.Platform)
+		switch {
+		case pb.Status.Phase == v1alpha1.BuildScanningBaseline && current != nil && b.BaselineFixable == nil:
+			scan := worker.ScanTask{Image: p.config.patchedRepository(pb.Spec.Repository) + "@" + current.PatchedDigest}
+			out = append(out, task{p.scanJob(pb, "rescan", b.Platform, scan), saveAs(func(r worker.ScanResult) error {
+				b.BaselineFixable = &r.Fixable
+				return nil
+			})})
+		case pb.Status.Phase == v1alpha1.BuildScanningSource && b.ReportRef == "":
+			scan := worker.ScanTask{Image: pb.Spec.Repository + "@" + b.SourceDigest, ReportRepo: p.config.reportRepository(pb.Spec.Repository)}
+			out = append(out, task{p.scanJob(pb, "scan", b.Platform, scan), saveAs(func(r worker.ScanResult) error {
+				if r.ReportRef != "" && r.OSFamily == "" { // zero findings only means "nothing to fix" when there was an OS to assess
+					return errors.New(b.Platform + ": no OS packages detected; Copa can only patch OS packages")
+				}
+				b.ReportRef, b.Fixable = r.ReportRef, &r.Fixable
+				return checkPinned(r.ReportRef, scan.ReportRepo)
+			})})
+		// Copa publishes nothing when there's nothing to update. The verify Job checks that for itself and puts
+		// the source image in the index.
+		case pb.Status.Phase == v1alpha1.BuildBuilding && b.StagedRef == "" && (b.Fixable == nil || *b.Fixable > 0):
+			out = append(out, task{p.buildJob(pb, b), saveAs(func(r worker.BuildResult) error {
+				b.StagedRef, b.VEXRef = r.StagedRef, r.VEXRef
+				return checkBuild(r, p.config.stagingRepository(pb.Spec.Repository))
+			})})
+		}
+	}
+	return out
+}
+
+// nextPhase moves a build whose Jobs have all succeeded to the phase that follows.
+func (p *pass) nextPhase(pb *v1alpha1.PatchBuild) {
+	switch pb.Status.Phase {
+	case "", v1alpha1.BuildPending:
+		pb.Status.Platforms = nil
+		for _, source := range pb.Spec.Platforms {
+			pb.Status.Platforms = append(pb.Status.Platforms, v1alpha1.PlatformBuild{Platform: source.Platform, SourceDigest: source.Digest})
+		}
+		setBuildPhase(pb, v1alpha1.BuildScanningSource, "scanning source")
+		if pb.Spec.Baseline != nil {
+			setBuildPhase(pb, v1alpha1.BuildScanningBaseline, "rescanning current patch %s", pb.Spec.Baseline.Tag)
+		}
+	case v1alpha1.BuildScanningBaseline:
+		setBuildPhase(pb, v1alpha1.BuildNothingToFix, "current patch %s has no new fixes", pb.Spec.Baseline.Tag)
+		if slices.ContainsFunc(pb.Status.Platforms, func(b v1alpha1.PlatformBuild) bool { return hasNewFixes(pb.Spec.Baseline, b) }) {
+			setBuildPhase(pb, v1alpha1.BuildScanningSource, "new fixes available; scanning source")
+		}
+	case v1alpha1.BuildScanningSource:
+		total := *cmp.Or(fixable(pb), new(int))
+		if total == 0 {
+			setBuildPhase(pb, v1alpha1.BuildNothingToFix, "no fixable OS vulnerabilities")
+		} else if pb.Spec.ScanOnly || p.config.Mode == ModeReportOnly {
+			setBuildPhase(pb, v1alpha1.BuildScanned, "%d fixable OS vulnerabilities (report-only)", total)
+		} else {
+			setBuildPhase(pb, v1alpha1.BuildBuilding, "patching %d fixable OS vulnerabilities", total)
+		}
+	case v1alpha1.BuildBuilding:
+		setBuildPhase(pb, v1alpha1.BuildVerifying, "verifying staged images")
+	case v1alpha1.BuildVerifying:
+		setBuildPhase(pb, v1alpha1.BuildPromoted, "promoted %s", pb.Status.Promoted.Tag)
+	case v1alpha1.BuildPromoted, v1alpha1.BuildNothingToFix, v1alpha1.BuildScanned, v1alpha1.BuildFailed: // finished
+	}
+}
+
+// hasNewFixes reports whether the current patch has more fixable vulnerabilities than when it was verified, which means
+// new fixes were published since, or doesn't cover the platform. A patch that couldn't fix everything isn't rebuilt every
+// interval. This compares counts: a new fix that appears just as another finding goes away isn't noticed.
+func hasNewFixes(baseline *v1alpha1.PatchRef, b v1alpha1.PlatformBuild) bool {
+	current := baseline.Platform(b.Platform)
+	return current == nil || *b.BaselineFixable > current.RemainingFixable
+}
+
+// anotherPublishes reports whether the verify Job of another build that publishes under the same tag base is running.
+// That Job picks the next free revision tag, so two at once (a tag moved while its old digest was still building) could
+// pick the same revision and overwrite each other's tag. Once this build's own Job exists, it was its turn.
+func (p *pass) anotherPublishes(pb *v1alpha1.PatchBuild) bool {
+	p.hold()
+	target := func(b *v1alpha1.PatchBuild) string {
+		return p.config.patchedRepository(b.Spec.Repository) + ":" + tagBase(b.Spec.Reference)
+	}
+	rivals := map[string]bool{}
+	for _, b := range p.buildsOf(p.Client, "") {
+		rivals[b.Name] = b.Name != pb.Name && target(&b) == target(pb)
+	}
+	jobs := list[batchv1.JobList](p, p.live, client.InNamespace(p.config.VerifierNamespace), client.MatchingLabels{labelStage: "verify"})
+	running := false
+	for _, j := range jobs.Items {
+		if j.Labels[v1alpha1.LabelPatchBuild] == pb.Name {
+			return false
+		}
+		running = running || rivals[j.Labels[v1alpha1.LabelPatchBuild]] && ending(&j) == nil
+	}
+	return running
+}
+
+// stoppedForReportOnly stops a build that would publish something, if the controller now runs in report-only mode. It
+// deletes the unfinished Jobs. Foreground deletion keeps a Job until its pods are gone, so once none is left, nothing
+// can publish anymore. A verify Job that had already finished isn't stopped, so that what it did gets recorded.
+func (p *pass) stoppedForReportOnly(pb *v1alpha1.PatchBuild) bool {
+	if p.config.Mode != ModeReportOnly || pb.Status.Phase != v1alpha1.BuildBuilding && pb.Status.Phase != v1alpha1.BuildVerifying {
+		return false
+	}
+	running, verified := false, false
+	for _, ns := range []string{p.config.BuilderNamespace, p.config.VerifierNamespace} {
+		for _, job := range list[batchv1.JobList](p, p.Client, client.InNamespace(ns), client.MatchingLabels{v1alpha1.LabelPatchBuild: pb.Name}).Items {
+			if ending(&job) != nil && job.DeletionTimestamp == nil {
+				verified = verified || job.Labels[labelStage] == "verify"
+				continue
+			}
+			running = true
+			p.do(func() error {
+				return client.IgnoreNotFound(p.Delete(p.ctx, &job, client.PropagationPolicy(metav1.DeletePropagationForeground)))
+			})
+		}
+	}
+	if running {
+		pb.Status.Message = "stopping: the controller now runs in report-only mode"
+	} else if !verified {
+		setBuildPhase(pb, v1alpha1.BuildScanned, "stopped before publishing: the controller now runs in report-only mode")
+	}
+	return running || !verified
+}
+
+// runJob creates the Job if it doesn't exist and reports how it's doing.
+func (p *pass) runJob(want *batchv1.Job) jobState {
+	var job batchv1.Job
+	if !p.get(&job, want.Namespace, want.Name) {
+		p.do(func() error { return client.IgnoreAlreadyExists(p.Create(p.ctx, want)) })
+		return jobRunning{}
+	}
+	pods := list[corev1.PodList](p, p.Client, client.InNamespace(job.Namespace), client.MatchingLabels{batchv1.JobNameLabel: job.Name}).Items
+	end := ending(&job)
+	if end == nil {
+		return jobRunning{unschedulable(&job, pods)}
+	}
+	message, found := workerMessage(pods)
+	switch {
+	case p.err != nil:
+		return jobRunning{}
+	case !found && age(&end.LastTransitionTime) < podCacheGrace:
+		return jobRunning{"reading the result of Job " + job.Name}
+	case end.Type == batchv1.JobComplete:
+		return jobSucceeded{message}
+	}
+	var reported worker.Failure
+	if json.Unmarshal([]byte(message), &reported) == nil {
+		message = cmp.Or(reported.Error, message)
+	}
+	return jobFailed{cmp.Or(message, end.Reason+": "+end.Message)}
+}
+
+// ending returns the condition that says how a Job ended, or nil if it's unfinished.
+func ending(job *batchv1.Job) *batchv1.JobCondition {
+	for _, c := range job.Status.Conditions {
+		if c.Status == corev1.ConditionTrue && (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed) {
+			return &c
+		}
+	}
+	return nil
+}
+
+// workerMessage returns what a Job's worker reported, and whether its finished container was found.
+func workerMessage(pods []corev1.Pod) (string, bool) {
+	for _, pod := range pods {
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.Name == workerContainerName && cs.State.Terminated != nil {
+				return strings.TrimSpace(cs.State.Terminated.Message), true
 			}
 		}
 	}
-	return "", false, nil
+	return "", false
+}
+
+// unschedulable reports a Job pod the scheduler can't place, so a missing builder node shows up in the status
+// instead of looking like a slow scan until the Job deadline.
+func unschedulable(job *batchv1.Job, pods []corev1.Pod) string {
+	for _, pod := range pods {
+		for _, c := range pod.Status.Conditions {
+			if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
+				return fmt.Sprintf("waiting: %s pod can't be scheduled: %s", job.Labels[labelStage], c.Message)
+			}
+		}
+	}
+	return ""
+}
+
+// age returns how long ago t was, or zero if it isn't set.
+func age(t *metav1.Time) time.Duration {
+	if t == nil {
+		return 0
+	}
+	return time.Since(t.Time)
+}
+
+// trimMessage shortens a message for a status. A tool's output usually ends with the reason.
+func trimMessage(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if len(msg) > 600 {
+		return msg[:100] + " … " + msg[len(msg)-500:]
+	}
+	return msg
 }

@@ -6,13 +6,16 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"strings"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/sozercan/copacabana/api/v1alpha1"
 )
 
 // Types used in the statement and envelope.
@@ -54,15 +57,11 @@ type Source struct {
 
 // PlatformRecord is one platform of the patch.
 type PlatformRecord struct {
-	Platform      string `json:"platform"`
-	SourceDigest  string `json:"sourceDigest"`
-	PatchedDigest string `json:"patchedDigest"`
-	ReportRef     string `json:"reportRef"`
-	VEXRef        string `json:"vexRef,omitempty"`
+	v1alpha1.PlatformPatch
+	ReportRef string `json:"reportRef"`
+	VEXRef    string `json:"vexRef,omitempty"`
 	// Fixed lists vulnerability/package pairs the build claimed fixed and the rescan confirmed gone.
 	Fixed []string `json:"fixed"`
-	// RemainingFixable counts fixable vulnerabilities still present after patching.
-	RemainingFixable int `json:"remainingFixable"`
 }
 
 // Builder records the tools and build that produced the patch.
@@ -78,50 +77,42 @@ type VerificationRecord struct {
 	PostPatchScan string `json:"postPatchScan"`
 }
 
-// Envelope is a DSSE envelope.
+// Envelope is a DSSE envelope. JSON encodes the byte slices as base64, as DSSE asks for.
 type Envelope struct {
 	PayloadType string      `json:"payloadType"`
-	Payload     string      `json:"payload"`
+	Payload     []byte      `json:"payload"`
 	Signatures  []Signature `json:"signatures"`
 }
 
 // Signature is one DSSE signature.
 type Signature struct {
 	KeyID string `json:"keyid"`
-	Sig   string `json:"sig"`
+	Sig   []byte `json:"sig"`
 }
 
 // pae is the DSSE pre-authentication encoding.
-func pae(payloadType string, payload []byte) []byte {
-	return fmt.Appendf(nil, "DSSEv1 %d %s %d %s", len(payloadType), payloadType, len(payload), payload)
+func pae(payload []byte) []byte {
+	return fmt.Appendf(nil, "DSSEv1 %d %s %d %s", len(PayloadType), PayloadType, len(payload), payload)
 }
 
-// KeyID derives a short key ID from a public key.
-func KeyID(pub ed25519.PublicKey) string {
-	sum := sha256.Sum256(pub)
-	return hex.EncodeToString(sum[:8])
-}
-
-// Sign marshals and signs a statement.
-func Sign(st *Statement, priv ed25519.PrivateKey) ([]byte, error) {
-	payload, err := json.Marshal(st)
+// Sign marshals and signs a statement about the index name@sha256:hex.
+func Sign(name, hexDigest string, p Predicate, priv ed25519.PrivateKey) ([]byte, error) {
+	payload, err := json.Marshal(Statement{
+		Type: StatementType, PredicateType: PredicateType, Predicate: p,
+		Subject: []Subject{{Name: name, Digest: map[string]string{"sha256": hexDigest}}},
+	})
 	if err != nil {
 		return nil, err
 	}
-	sig := ed25519.Sign(priv, pae(PayloadType, payload))
-	pub, ok := priv.Public().(ed25519.PublicKey)
-	if !ok {
-		return nil, errors.New("unexpected public key type")
-	}
-	return json.Marshal(Envelope{
-		PayloadType: PayloadType,
-		Payload:     base64.StdEncoding.EncodeToString(payload),
-		Signatures:  []Signature{{KeyID: KeyID(pub), Sig: base64.StdEncoding.EncodeToString(sig)}},
-	})
+	keyID := sha256.Sum256(priv[ed25519.PrivateKeySize-ed25519.PublicKeySize:])
+	return json.Marshal(Envelope{PayloadType: PayloadType, Payload: payload, Signatures: []Signature{
+		{KeyID: hex.EncodeToString(keyID[:8]), Sig: ed25519.Sign(priv, pae(payload))},
+	}})
 }
 
-// Verify checks an envelope against a trusted public key and returns the statement.
-func Verify(envelope []byte, pub ed25519.PublicKey) (*Statement, error) {
+// Verify checks that an envelope is signed with a trusted public key and is about the index with this digest, and
+// returns what it says.
+func Verify(envelope []byte, pub ed25519.PublicKey, digest string) (*Predicate, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		// ed25519.Verify panics on a key of the wrong size, such as no key in report-only mode.
 		return nil, errors.New("no trusted public key configured")
@@ -130,105 +121,67 @@ func Verify(envelope []byte, pub ed25519.PublicKey) (*Statement, error) {
 	if err := json.Unmarshal(envelope, &env); err != nil {
 		return nil, fmt.Errorf("parsing envelope: %w", err)
 	}
-	if env.PayloadType != PayloadType {
-		return nil, fmt.Errorf("unexpected payload type %q", env.PayloadType)
-	}
-	payload, err := base64.StdEncoding.DecodeString(env.Payload)
-	if err != nil {
-		return nil, fmt.Errorf("decoding payload: %w", err)
-	}
-	verified := false
-	for _, s := range env.Signatures {
-		sig, err := base64.StdEncoding.DecodeString(s.Sig)
-		if err != nil {
-			continue
-		}
-		if ed25519.Verify(pub, pae(env.PayloadType, payload), sig) {
-			verified = true
-			break
-		}
-	}
-	if !verified {
-		return nil, errors.New("no valid signature from the trusted key")
+	signed := func(s Signature) bool { return ed25519.Verify(pub, pae(env.Payload), s.Sig) }
+	if env.PayloadType != PayloadType || !slices.ContainsFunc(env.Signatures, signed) {
+		return nil, fmt.Errorf("no valid signature from the trusted key on a payload of type %q", env.PayloadType)
 	}
 	var st Statement
-	if err := json.Unmarshal(payload, &st); err != nil {
+	if err := json.Unmarshal(env.Payload, &st); err != nil {
 		return nil, fmt.Errorf("parsing statement: %w", err)
 	}
 	if st.Type != StatementType || st.PredicateType != PredicateType {
 		return nil, fmt.Errorf("unexpected statement type %q / predicate %q", st.Type, st.PredicateType)
 	}
-	return &st, nil
+	if len(st.Subject) != 1 || "sha256:"+st.Subject[0].Digest["sha256"] != digest {
+		return nil, fmt.Errorf("the statement isn't about %s", digest)
+	}
+	return &st.Predicate, nil
 }
 
-// SubjectDigest returns the sha256 digest of the statement's single subject as sha256:hex.
-func (st *Statement) SubjectDigest() (string, error) {
-	if len(st.Subject) != 1 {
-		return "", fmt.Errorf("expected one subject, got %d", len(st.Subject))
+// GenerateKey writes a new key pair to a directory, as signing.key and signing.pub.
+func GenerateKey(dir string) error {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
 	}
-	h, ok := st.Subject[0].Digest["sha256"]
-	if !ok {
-		return "", errors.New("subject has no sha256 digest")
+	privateDER, privateErr := x509.MarshalPKCS8PrivateKey(private)
+	publicDER, publicErr := x509.MarshalPKIXPublicKey(public)
+	if err := errors.Join(privateErr, publicErr); err != nil {
+		return err
 	}
-	return "sha256:" + h, nil
+	// One after the other: a new public key next to an old private key would make every later signature worthless.
+	if err := os.WriteFile(filepath.Join(dir, "signing.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateDER}), 0o600); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "signing.pub"), pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicDER}), 0o644) //nolint:gosec // it's public
 }
 
-// GenerateKey returns a new key pair as PEM.
-func GenerateKey() (privPEM, pubPEM []byte, err error) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, nil, err
-	}
-	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return nil, nil, err
-	}
-	pubDER, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return nil, nil, err
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}),
-		pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}), nil
+// ReadPrivateKey reads a PEM ed25519 private key.
+func ReadPrivateKey(path string) (ed25519.PrivateKey, error) {
+	return readKey[ed25519.PrivateKey](path, x509.ParsePKCS8PrivateKey)
 }
 
-// ParsePrivateKey parses a PEM ed25519 private key.
-func ParsePrivateKey(data []byte) (ed25519.PrivateKey, error) {
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return nil, errors.New("no PEM block in private key")
-	}
-	k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+// ReadPublicKey reads a PEM ed25519 public key.
+func ReadPublicKey(path string) (ed25519.PublicKey, error) {
+	return readKey[ed25519.PublicKey](path, x509.ParsePKIXPublicKey)
+}
+
+func readKey[K ed25519.PrivateKey | ed25519.PublicKey](path string, parse func([]byte) (any, error)) (K, error) {
+	raw, err := os.ReadFile(path) //nolint:gosec // the path is configuration
 	if err != nil {
 		return nil, err
 	}
-	priv, ok := k.(ed25519.PrivateKey)
-	if !ok {
-		return nil, errors.New("private key is not ed25519")
-	}
-	return priv, nil
-}
-
-// ParsePublicKey parses a PEM ed25519 public key.
-func ParsePublicKey(data []byte) (ed25519.PublicKey, error) {
-	block, _ := pem.Decode(data)
+	block, _ := pem.Decode(raw)
 	if block == nil {
-		return nil, errors.New("no PEM block in public key")
+		return nil, fmt.Errorf("%s has no PEM block", path)
 	}
-	k, err := x509.ParsePKIXPublicKey(block.Bytes)
+	parsed, err := parse(block.Bytes)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	pub, ok := k.(ed25519.PublicKey)
+	key, ok := parsed.(K)
 	if !ok {
-		return nil, errors.New("public key is not ed25519")
+		return nil, fmt.Errorf("%s has a %T, not an ed25519 key", path, parsed)
 	}
-	return pub, nil
-}
-
-// SubjectName strips a tag or digest from a reference for use as a subject name.
-func SubjectName(repo string) string {
-	if i := strings.Index(repo, "@"); i >= 0 {
-		return repo[:i]
-	}
-	return repo
+	return key, nil
 }

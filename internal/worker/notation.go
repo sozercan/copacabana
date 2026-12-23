@@ -3,46 +3,43 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 )
 
-// NotationSigner signs with the Notation CLI using a key and certificate chain mounted into the verify Job. The
-// signature is what a cluster image integrity policy (such as Gatekeeper with Ratify) checks at admission; the DSSE attestation
-// remains the controller's own check. insecure lists plain-HTTP registry hosts.
-func NotationSigner(keyPath, certPath string, insecure []string) Signer {
-	return func(ctx context.Context, pinned string) error {
-		dir, err := os.MkdirTemp("", "notation")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(dir)
-		cfg := map[string]any{
-			"default": "copa",
-			"keys":    []map[string]string{{"name": "copa", "keyPath": keyPath, "certPath": certPath}},
-		}
-		raw, _ := json.Marshal(cfg)
-		if err := os.MkdirAll(filepath.Join(dir, "notation"), 0o700); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(dir, "notation", "signingkeys.json"), raw, 0o600); err != nil {
-			return err
-		}
-		args := []string{"sign", "--key", "copa"}
-		host := strings.SplitN(pinned, "/", 2)[0]
-		for _, h := range insecure {
-			if h == host {
-				args = append(args, "--insecure-registry")
-			}
-		}
-		cmd := exec.CommandContext(ctx, "notation", append(args, pinned)...)
-		cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+dir)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("notation sign: %w: %s", err, strings.TrimSpace(string(out)))
-		}
-		return nil
+type notationKeys struct {
+	Default string        `json:"default"`
+	Keys    []notationKey `json:"keys"`
+}
+
+type notationKey struct {
+	Name     string `json:"name"`
+	KeyPath  string `json:"keyPath"`
+	CertPath string `json:"certPath"`
+}
+
+// notationSign signs a pinned image with the Notation CLI, if the verify Job has a key for that. The signature is what a
+// cluster image integrity policy (such as Gatekeeper with Ratify) checks at admission; the DSSE attestation remains the
+// controller's own check.
+func (w Worker) notationSign(ctx context.Context, pinned string) error {
+	key := filepath.Join(w.Keys, "notation.key")
+	if _, err := os.Stat(key); err != nil {
+		return nil // signing with Notation is optional
 	}
+	home, err := os.MkdirTemp("", "notation")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(home) }()
+	keys, err := json.Marshal(notationKeys{Default: "copa", Keys: []notationKey{{Name: "copa", KeyPath: key, CertPath: filepath.Join(w.Keys, "notation.crt")}}})
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(home, "notation")
+	if err := errors.Join(os.Mkdir(dir, 0o700), os.WriteFile(filepath.Join(dir, "signingkeys.json"), keys, 0o600), os.Setenv("XDG_CONFIG_HOME", home)); err != nil {
+		return err
+	}
+	return run(ctx, "notation", "sign", "--key", "copa", fmt.Sprintf("--insecure-registry=%t", w.Registry.Insecure(pinned)), pinned)
 }

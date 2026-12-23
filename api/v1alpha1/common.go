@@ -1,5 +1,7 @@
 package v1alpha1
 
+import "slices"
+
 // Well-known labels and annotations.
 const (
 	// LabelNamespaceOptIn opts a namespace in to patching.
@@ -51,7 +53,7 @@ type PlatformPatch struct {
 	PatchedDigest string `json:"patchedDigest"`
 	// RemainingFixable is how many fixable vulnerabilities the post-patch scan still found.
 	// +optional
-	RemainingFixable int `json:"remainingFixable,omitempty"`
+	RemainingFixable int `json:"remainingFixable"`
 }
 
 // PatchRef identifies a promoted, verified patch.
@@ -69,6 +71,17 @@ type PatchRef struct {
 	// Platforms in the index. One that had nothing to fix is the source image itself: both digests are equal.
 	// +optional
 	Platforms []PlatformPatch `json:"platforms,omitempty"`
+}
+
+// Platform returns what the patch has for a platform, or nil if it doesn't cover it or there's no patch.
+func (p *PatchRef) Platform(platform string) *PlatformPatch {
+	if p == nil {
+		return nil
+	}
+	if i := slices.IndexFunc(p.Platforms, func(pp PlatformPatch) bool { return pp.Platform == platform }); i >= 0 {
+		return &p.Platforms[i]
+	}
+	return nil
 }
 
 // WorkloadRef points at a workload that uses a source image.

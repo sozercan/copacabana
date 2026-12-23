@@ -74,7 +74,3 @@ type SourceImageList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []SourceImage `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&SourceImage{}, &SourceImageList{})
-}

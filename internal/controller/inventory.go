@@ -6,24 +6,18 @@ import (
 	"fmt"
 	"path"
 	"slices"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/events"
+	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
@@ -33,313 +27,234 @@ import (
 
 const gapNoPlatforms = "source has none of the required platforms"
 
-var inventoryKey = reconcile.Request{NamespacedName: types.NamespacedName{Name: "inventory"}}
+// exactTagInterval is how long a decision that a short tag is exact, or isn't, is kept.
+const exactTagInterval = time.Hour
 
-// InventoryReconciler finds the images opted-in Deployments ask for, resolves them to digests,
-// and keeps one SourceImage per digest.
-type InventoryReconciler struct {
-	client.Client
-	Config   *Config
-	Registry *registry.Client
-	Recorder events.EventRecorder
-
-	mu     sync.Mutex
-	cache  map[string]cachedResolve
-	public map[string]cachedPublic
-	exact  map[string]cachedExact // by canonical reference
+// workload is a workload of any kind the inventory understands, and its pod template.
+type workload struct {
+	kind     string // empty for a Deployment, as in v1alpha1.WorkloadRef
+	object   client.Object
+	template *corev1.PodTemplateSpec
 }
 
-type cachedResolve struct {
-	at  time.Time
-	res *registry.Resolved
-	err error
+func workloadOf(o runtime.Object) workload {
+	switch o := o.(type) {
+	case *appsv1.Deployment:
+		return workload{"", o, &o.Spec.Template}
+	case *appsv1.StatefulSet:
+		return workload{"StatefulSet", o, &o.Spec.Template}
+	case *appsv1.DaemonSet:
+		return workload{"DaemonSet", o, &o.Spec.Template}
+	case *batchv1.CronJob:
+		return workload{"CronJob", o, &o.Spec.JobTemplate.Spec.Template}
+	default:
+		return workload{template: &corev1.PodTemplateSpec{}}
+	}
 }
 
-type cachedExact struct {
-	at    time.Time
-	exact bool
+// optedInWorkloads lists the workloads in a namespace whose pod template carries the opt-in label, Deployments first.
+// Bare pods aren't included: admission already swapped their images, so their specs don't show the source.
+func (p *pass) optedInWorkloads(ns string) (out []workload) {
+	for _, l := range []client.ObjectList{&appsv1.DeploymentList{}, &appsv1.StatefulSetList{}, &appsv1.DaemonSetList{}, &batchv1.CronJobList{}} {
+		p.do(func() error { return p.List(p.ctx, l, client.InNamespace(ns)) })
+		p.do(func() error {
+			return meta.EachListItem(l, func(o runtime.Object) error {
+				if w := workloadOf(o); optedIn(w.template) {
+					out = append(out, w)
+				}
+				return nil
+			})
+		})
+	}
+	return out
 }
 
-type cachedPublic struct {
-	at     time.Time
-	public bool
-	err    error
+func optedIn(t *corev1.PodTemplateSpec) bool {
+	return t.Labels[v1alpha1.LabelWorkloadOptIn] == v1alpha1.OptInValue
 }
 
-// SetupWithManager registers the reconciler. Every workload or Namespace change triggers one inventory pass.
-func (r *InventoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	toInventory := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
-		return []reconcile.Request{inventoryKey}
-	})
-	return ctrl.NewControllerManagedBy(mgr).
-		Named("inventory").
-		Watches(&appsv1.Deployment{}, toInventory).
-		Watches(&appsv1.StatefulSet{}, toInventory).
-		Watches(&appsv1.DaemonSet{}, toInventory).
-		Watches(&batchv1.CronJob{}, toInventory).
-		Watches(&corev1.Namespace{}, toInventory).
-		WithOptions(controllerOptions(1)).
-		Complete(r)
+// containers returns a pod's init containers and containers.
+func containers(spec *corev1.PodSpec) []corev1.Container {
+	return slices.Concat(spec.InitContainers, spec.Containers)
 }
 
-type usage struct {
-	parsed    imageref.Parsed
+// uses reports whether a pod asks for a canonical source reference, in any spelling.
+func uses(spec *corev1.PodSpec, source string) bool {
+	return slices.ContainsFunc(containers(spec), func(c corev1.Container) bool { return imageref.Canonical(c.Image) == source })
+}
+
+// reference is a canonical reference in use, and who uses it.
+type reference struct {
+	image     imageref.Parsed
 	workloads []v1alpha1.WorkloadRef
-	objs      []client.Object
+	objects   []client.Object
 }
 
-// Reconcile rebuilds the inventory.
-func (r *InventoryReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
+// source is a digest in use, and every reference that resolves to it.
+type source struct {
+	repository           string
+	resolved             registry.Resolved
+	references, floating []string
+	workloads            []v1alpha1.WorkloadRef
+}
 
-	var nsList corev1.NamespaceList
-	if err := r.List(ctx, &nsList, client.MatchingLabels{v1alpha1.LabelNamespaceOptIn: v1alpha1.OptInValue}); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// canonical reference -> usage
-	uses := map[string]*usage{}
-	for _, ns := range nsList.Items {
-		templates, err := optedInTemplates(ctx, r.Client, ns.Name)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		for _, t := range templates {
-			for _, img := range templateImages(t.spec) {
-				p, err := imageref.Parse(img)
-				if err != nil {
-					r.Recorder.Eventf(t.obj, nil, corev1.EventTypeWarning, "InvalidImage", "Inventory", "%v", err)
-					continue
-				}
-				key := p.Canonical()
-				u, ok := uses[key]
-				if !ok {
-					u = &usage{parsed: p}
-					uses[key] = u
-				}
-				kind := t.kind
-				if kind == "Deployment" {
-					kind = ""
-				}
-				u.workloads = append(u.workloads, v1alpha1.WorkloadRef{Kind: kind, Namespace: ns.Name, Name: t.obj.GetName(), Reference: img})
-				u.objs = append(u.objs, t.obj)
-			}
+// reconcileInventory finds the images opted-in workloads ask for, resolves them to digests, and keeps one SourceImage
+// per digest.
+func (c *Controller) reconcileInventory(ctx context.Context, _ reconcile.Request) (ctrl.Result, error) {
+	p := &pass{Controller: c, ctx: ctx}
+	sources := p.sourcesInUse()
+	recorded := map[string]v1alpha1.SourceImage{}
+	for _, si := range list[v1alpha1.SourceImageList](p, p.Client).Items {
+		recorded[si.Name] = si
+		if sources[si.Name] == nil && len(si.Status.UsedBy)+len(si.Status.References) > 0 {
+			sources[si.Name] = &source{} // nothing uses it anymore
 		}
 	}
-
-	// Resolve each reference and group by digest.
-	type group struct {
-		repo      string
-		res       *registry.Resolved
-		refs      []string
-		floating  []string
-		workloads []v1alpha1.WorkloadRef
+	if p.err != nil {
+		return ctrl.Result{}, p.err
 	}
-	groups := map[string]*group{}
-	for key, u := range uses {
-		res, err := r.resolve(ctx, key)
-		if err != nil {
-			log.Info("can't resolve image", "reference", key, "error", err.Error())
-			// Tell the team: an image the controller can't read (private registry without credentials, rate
-			// limit, typo) is never patched, and nothing else would say so.
-			for _, o := range u.objs {
-				r.Recorder.Eventf(o, nil, corev1.EventTypeWarning, "ImageNotResolved", "Inventory",
-					"%s can't be resolved, so it won't be patched: %v", key, err)
-			}
-			continue
-		}
-		gk := u.parsed.Repository + "@" + res.Digest
-		g, ok := groups[gk]
-		if !ok {
-			// Anyone who can pull from the patched registry can read a patch, including the source layers it
-			// copies. Only patch sources that are already readable without credentials.
-			public, err := r.isPublic(ctx, gk)
-			if err != nil || !public {
-				reason := "it isn't readable without credentials, and patched copies would be"
-				if err != nil {
-					reason = fmt.Sprintf("can't check whether it's readable without credentials: %v", err)
-				}
-				log.Info("skipping source", "reference", key, "reason", reason)
-				for _, o := range u.objs {
-					r.Recorder.Eventf(o, nil, corev1.EventTypeWarning, "PrivateSource", "Inventory",
-						"%s won't be patched: %s", key, reason)
-				}
-				continue
-			}
-			g = &group{repo: u.parsed.Repository, res: res}
-			groups[gk] = g
-		}
-		if imageref.FloatingTag(u.parsed) && !r.isExact(ctx, u.parsed) {
-			g.floating = append(g.floating, key)
-		} else {
-			g.refs = append(g.refs, key)
-		}
-		g.workloads = append(g.workloads, u.workloads...)
-	}
-
-	// One bad source must not stop the others from being recorded, so errors are collected and returned at the end.
+	// One bad source must not stop the others from being recorded, so each gets its own pass.
 	var errs []error
-	now := metav1.Now()
-	seen := map[string]bool{}
-	for gk, g := range groups {
-		name := imageref.ObjectName(gk, path.Base(g.repo))
-		seen[name] = true
-		var si v1alpha1.SourceImage
-		err := r.Get(ctx, client.ObjectKey{Name: name}, &si)
-		if apierrors.IsNotFound(err) {
-			si = v1alpha1.SourceImage{
-				ObjectMeta: metav1.ObjectMeta{Name: name},
-				Spec:       v1alpha1.SourceImageSpec{Repository: g.repo, Digest: g.res.Digest, Platforms: g.res.Platforms},
-			}
-			if err := r.Create(ctx, &si); err != nil {
-				errs = append(errs, fmt.Errorf("creating SourceImage %s: %w", name, err))
-				continue
-			}
-			log.Info("new source image", "name", name, "repository", g.repo, "digest", g.res.Digest)
-		} else if err != nil {
-			errs = append(errs, err)
-			continue
-		} else if !equality.Semantic.DeepEqual(si.Spec.Platforms, g.res.Platforms) {
-			// The configured platforms changed (or the source gained or lost one): builds and the catalog's
-			// coverage check both follow spec.platforms, so keep it current.
-			sp := client.MergeFrom(si.DeepCopy())
-			si.Spec.Platforms = g.res.Platforms
-			if err := r.Patch(ctx, &si, sp); err != nil {
-				errs = append(errs, fmt.Errorf("updating platforms of SourceImage %s: %w", name, err))
-				continue
-			}
-			log.Info("source platforms changed", "name", name, "platforms", g.res.Platforms)
-		}
-		sort.Strings(g.refs)
-		sort.Strings(g.floating)
-		sort.Slice(g.workloads, func(i, j int) bool {
-			a, b := g.workloads[i], g.workloads[j]
-			return a.Namespace+"/"+a.Name+a.Reference < b.Namespace+"/"+b.Name+b.Reference
-		})
-		patch := client.MergeFrom(si.DeepCopy())
-		si.Status.References = g.refs
-		si.Status.FloatingReferences = g.floating
-		si.Status.UsedBy = g.workloads
-		si.Status.UsedByCount = len(g.workloads)
-		si.Status.LastResolved = &now
-		if len(g.res.Platforms) == 0 {
-			si.Status.Gap = fmt.Sprintf("%s %v (it has %v)", gapNoPlatforms, r.Config.Platforms, g.res.Available)
-		} else if strings.HasPrefix(si.Status.Gap, gapNoPlatforms) {
-			si.Status.Gap = ""
-		}
-		if err := r.Status().Patch(ctx, &si, patch); err != nil {
-			errs = append(errs, fmt.Errorf("updating SourceImage %s: %w", name, err))
-		}
-	}
-
-	// Source images nothing uses anymore keep their record but lose their users.
-	var all v1alpha1.SourceImageList
-	if err := r.List(ctx, &all); err != nil {
-		return ctrl.Result{}, err
-	}
-	for i := range all.Items {
-		si := &all.Items[i]
-		if seen[si.Name] || len(si.Status.UsedBy) == 0 && len(si.Status.References) == 0 {
-			continue
-		}
-		patch := client.MergeFrom(si.DeepCopy())
-		si.Status.UsedBy = nil
-		si.Status.UsedByCount = 0
-		si.Status.References = nil
-		si.Status.FloatingReferences = nil
-		meta.SetStatusCondition(&si.Status.Conditions, metav1.Condition{
-			Type: "Ready", Status: metav1.ConditionFalse, Reason: "Unused",
-			Message: "no opted-in workload asks for this digest; swap-list entries are kept until removed",
-		})
-		if err := r.Status().Patch(ctx, si, patch); err != nil {
-			errs = append(errs, fmt.Errorf("updating SourceImage %s: %w", si.Name, err))
+	for name, s := range sources {
+		one := &pass{Controller: c, ctx: ctx}
+		si := recorded[name]
+		if one.recordSource(&si, name, s); one.err != nil {
+			errs = append(errs, fmt.Errorf("recording SourceImage %s: %w", name, one.err))
 		}
 	}
 	if len(errs) > 0 {
 		return ctrl.Result{}, errors.Join(errs...)
 	}
-	return ctrl.Result{RequeueAfter: r.Config.ResolveInterval}, nil
+	return ctrl.Result{RequeueAfter: c.config.ResolveInterval}, nil
 }
 
-// resolve resolves a canonical reference, caching results for ResolveInterval so tag drift is noticed.
-func (r *InventoryReconciler) resolve(ctx context.Context, ref string) (*registry.Resolved, error) {
-	r.mu.Lock()
-	if r.cache == nil {
-		r.cache = map[string]cachedResolve{}
+// sourcesInUse resolves the images that opted-in workloads ask for, and groups them by digest. The keys are the names of
+// the SourceImages.
+func (p *pass) sourcesInUse() map[string]*source {
+	sources := map[string]*source{}
+	for name, r := range p.referencesInUse() {
+		resolved, problem, err := p.resolvePublic(name, r.image.Repository)
+		if err != nil {
+			// Tell the team: an image the controller can't read (private registry without credentials, rate limit,
+			// typo) is never patched, and nothing else would say so.
+			p.log("skipping image", "reference", name, "reason", err.Error())
+			for _, o := range r.objects {
+				p.warn(o, problem, "Inventory", "%s won't be patched: %v", name, err)
+			}
+			continue
+		}
+		key := imageref.ObjectName(r.image.Repository+"@"+resolved.Digest, path.Base(r.image.Repository))
+		if sources[key] == nil {
+			sources[key] = &source{repository: r.image.Repository, resolved: *resolved}
+		}
+		s := sources[key]
+		s.workloads = append(s.workloads, r.workloads...)
+		if imageref.FloatingTag(r.image) && !p.isExact(r.image) {
+			s.floating = append(s.floating, name)
+		} else {
+			s.references = append(s.references, name)
+		}
 	}
-	c, ok := r.cache[ref]
-	r.mu.Unlock()
-	if ok && time.Since(c.at) < r.Config.ResolveInterval {
-		return c.res, c.err
-	}
-	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
-	defer cancel()
-	res, err := r.Registry.Resolve(ctx, ref, r.Config.Platforms)
-	r.mu.Lock()
-	r.cache[ref] = cachedResolve{at: time.Now(), res: res, err: err}
-	r.mu.Unlock()
-	return res, err
+	return sources
 }
 
-// exactTagInterval is how long a decision that a short tag is exact, or isn't, is kept.
-const exactTagInterval = time.Hour
+// referencesInUse returns the images that opted-in workloads in opted-in namespaces ask for, by canonical reference.
+func (p *pass) referencesInUse() map[string]*reference {
+	used := map[string]*reference{}
+	for _, ns := range list[corev1.NamespaceList](p, p.Client, client.MatchingLabels{v1alpha1.LabelNamespaceOptIn: v1alpha1.OptInValue}).Items {
+		for _, w := range p.optedInWorkloads(ns.Name) {
+			seen := map[string]bool{}
+			for _, c := range containers(&w.template.Spec) {
+				if seen[c.Image] {
+					continue
+				}
+				seen[c.Image] = true
+				image, err := imageref.Parse(c.Image)
+				if err != nil {
+					p.warn(w.object, "InvalidImage", "Inventory", "%v", err)
+					continue
+				}
+				if used[image.Canonical()] == nil {
+					used[image.Canonical()] = &reference{image: image}
+				}
+				r := used[image.Canonical()]
+				r.objects = append(r.objects, w.object)
+				r.workloads = append(r.workloads, v1alpha1.WorkloadRef{Kind: w.kind, Namespace: ns.Name, Name: w.object.GetName(), Reference: c.Image})
+			}
+		}
+	}
+	return used
+}
+
+// resolvePublic resolves a canonical reference. Results are remembered for ResolveInterval, so tag drift and access
+// changes are noticed. If the image can't be patched, it returns an event reason with the error.
+func (p *pass) resolvePublic(name, repository string) (_ *registry.Resolved, problem string, _ error) {
+	resolved, err := p.resolved.get(p.ctx, name, func(ctx context.Context) (*registry.Resolved, error) {
+		return p.registry.Resolve(ctx, name, p.config.Platforms)
+	})
+	if err != nil {
+		return nil, "ImageNotResolved", fmt.Errorf("it can't be resolved: %w", err)
+	}
+	// Anyone who can pull from the patched registry can read a patch, including the source layers it
+	// copies. Only patch sources that are already readable without credentials.
+	pinned := repository + "@" + resolved.Digest
+	public, err := p.public.get(p.ctx, pinned, func(ctx context.Context) (bool, error) { return p.registry.Public(ctx, pinned) })
+	if err == nil && !public {
+		err = errors.New("it isn't readable without credentials, and patched copies would be")
+	}
+	return resolved, "PrivateSource", err
+}
 
 // isExact reports whether a tag that looks floating names one release after all. If the tags can't be listed, the
 // last decision stands, and a tag without one counts as floating.
-func (r *InventoryReconciler) isExact(ctx context.Context, p imageref.Parsed) bool {
-	key := p.Canonical()
-	r.mu.Lock()
-	c := r.exact[key]
-	r.mu.Unlock()
-	if time.Since(c.at) < exactTagInterval {
-		return c.exact
-	}
-	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
-	defer cancel()
-	tags, err := r.Registry.ListTags(ctx, p.Repository)
+func (p *pass) isExact(image imageref.Parsed) bool {
+	exact, err := p.exact.get(p.ctx, image.Canonical(), func(ctx context.Context) (bool, error) {
+		tags, err := p.registry.ListTags(ctx, image.Repository)
+		return imageref.ExactTag(image.Tag, tags), err
+	})
 	if err != nil {
-		logf.FromContext(ctx).Info("can't list tags", "repository", p.Repository, "error", err.Error())
-		return c.exact
+		p.log("can't list tags", "repository", image.Repository, "error", err.Error())
 	}
-	c = cachedExact{at: time.Now(), exact: imageref.ExactTag(p.Tag, tags)}
-	r.mu.Lock()
-	if r.exact == nil {
-		r.exact = map[string]cachedExact{}
-	}
-	r.exact[key] = c
-	r.mu.Unlock()
-	return c.exact
+	return exact
 }
 
-// isPublic caches Registry.Public for the resolve interval, so access changes are picked up as tags are.
-func (r *InventoryReconciler) isPublic(ctx context.Context, pinned string) (bool, error) {
-	r.mu.Lock()
-	if r.public == nil {
-		r.public = map[string]cachedPublic{}
+// recordSource creates or updates a SourceImage. One that nothing uses anymore keeps its record but loses its users.
+func (p *pass) recordSource(si *v1alpha1.SourceImage, name string, s *source) {
+	unused := s.resolved.Digest == ""
+	if si.Name == "" {
+		si.Name = name
+		si.Spec = v1alpha1.SourceImageSpec{Repository: s.repository, Digest: s.resolved.Digest, Platforms: s.resolved.Platforms}
+		p.create(si)
+		p.log("new source image", "name", name, "repository", s.repository, "digest", s.resolved.Digest)
 	}
-	c, ok := r.public[pinned]
-	r.mu.Unlock()
-	if ok && time.Since(c.at) < r.Config.ResolveInterval {
-		return c.public, c.err
+	if !unused && !equality.Semantic.DeepEqual(si.Spec.Platforms, s.resolved.Platforms) {
+		// The configured platforms changed (or the source gained or lost one): builds and the catalog's
+		// coverage check both follow spec.platforms, so keep it current.
+		before := client.MergeFrom(si.DeepCopy())
+		si.Spec.Platforms = s.resolved.Platforms
+		p.patch(si, before)
 	}
-	ctx, cancel := context.WithTimeout(ctx, registryTimeout)
-	defer cancel()
-	public, err := r.Registry.Public(ctx, pinned)
-	r.mu.Lock()
-	r.public[pinned] = cachedPublic{at: time.Now(), public: public, err: err}
-	r.mu.Unlock()
-	return public, err
-}
-
-// templateImages returns the images of a pod template's containers and init containers.
-func templateImages(spec *corev1.PodSpec) []string {
-	var out []string
-	for _, c := range spec.InitContainers {
-		out = append(out, c.Image)
+	before := client.MergeFrom(si.DeepCopy())
+	slices.Sort(s.references)
+	slices.Sort(s.floating)
+	slices.SortFunc(s.workloads, func(a, b v1alpha1.WorkloadRef) int {
+		return strings.Compare(a.Namespace+"/"+a.Name+a.Reference+a.Kind, b.Namespace+"/"+b.Name+b.Reference+b.Kind)
+	})
+	si.Status.References, si.Status.FloatingReferences = s.references, s.floating
+	si.Status.UsedBy, si.Status.UsedByCount = s.workloads, len(s.workloads)
+	switch {
+	case unused:
+		meta.SetStatusCondition(&si.Status.Conditions, metav1.Condition{
+			Type: "Ready", Status: metav1.ConditionFalse, Reason: "Unused",
+			Message: "no opted-in workload asks for this digest; swap-list entries are kept until removed",
+		})
+	case len(s.resolved.Platforms) == 0:
+		si.Status.Gap = fmt.Sprintf("%s %v (it has %v)", gapNoPlatforms, p.config.Platforms, s.resolved.Available)
+	case strings.HasPrefix(si.Status.Gap, gapNoPlatforms):
+		si.Status.Gap = ""
 	}
-	for _, c := range spec.Containers {
-		out = append(out, c.Image)
+	if !unused {
+		si.Status.LastResolved = new(metav1.Now())
 	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	p.do(func() error { return p.Status().Patch(p.ctx, si, before) })
 }
