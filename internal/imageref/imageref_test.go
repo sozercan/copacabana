@@ -123,3 +123,29 @@ func TestTagBaseLeavesRoomForRevision(t *testing.T) {
 		t.Errorf("short tag changed to %q", got)
 	}
 }
+
+func TestExactTag(t *testing.T) {
+	postgres := []string{"16", "16.1", "16.2", "16-alpine", "16.1-alpine", "16.1-alpine3.19", "latest"}
+	nginx := []string{"1", "1.25", "1.25.3", "1.25-alpine", "1.25.3-alpine", "1-alpine"}
+	for _, tc := range []struct {
+		tag  string
+		tags []string
+		want bool
+	}{
+		{"16.1", postgres, true},
+		{"16.1-alpine3.19", postgres, true},
+		{"16", postgres, false},
+		{"16-alpine", postgres, false},
+		{"1.25", nginx, false},
+		{"1.25-alpine", nginx, false},
+		{"1-45", []string{"1", "1-45", "1-45-source"}, true},
+		{"1-45", []string{"1", "1-45", "1-45.1699"}, false},
+		{"1.25-alpine", []string{"1.25-alpine"}, false}, // a mirror with only this tag says nothing
+		{"16.1", []string{"16", "16.1", "16.10"}, true},
+		{"latest", postgres, false},
+	} {
+		if got := ExactTag(tc.tag, tc.tags); got != tc.want {
+			t.Errorf("ExactTag(%q, %v) = %v, want %v", tc.tag, tc.tags, got, tc.want)
+		}
+	}
+}
