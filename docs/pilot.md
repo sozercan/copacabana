@@ -48,8 +48,7 @@ or changes them, as long as no namespace has `copa.sh/approval=automatic` and no
    kubectl get sourceimages -o custom-columns='IMAGE:.status.references[0],PATCH:.status.current.tag,GAP:.status.gap'
    ```
 
-`hack/deploy.sh` is written for kind. Another cluster needs its own registry, identities and node pool; see
-[design.md](design.md).
+`hack/deploy.sh` is written for kind. Another cluster needs its own registry, identities and node pool.
 
 ## Measure
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Creates workloads that exercise edge cases. Run after `make demo` has promoted a patch for nginx:1.25.3-alpine.
-# Then run scenarios.sh, manual.sh, chain.sh, drift.sh, missed-swap-and-guard.sh and guard.sh. consumer.sh needs
+# Then run scenarios.sh, manual.sh, chain.sh, drift.sh and missed-swap-and-guard.sh. consumer.sh needs
 # MODE=consumer make deploy first. Forged patches: go run ./hack/forge.
 #   edge-health   automatic approval; readiness passes only on the unpatched image -> rollback to pinned source
 #   edge-elig     automatic approval; Recreate and probe-less Deployments (ineligible), and a Deployment whose
