@@ -237,8 +237,8 @@ func testPod(ns string, annotations map[string]string, init, main string) *corev
 func TestAdmissionSwapsOnlyWhatIsSelected(t *testing.T) {
 	as := connect(t)
 	admin, ctx := as(""), t.Context()
-	ns, closed, empty := newNamespace(t, admin, true), newNamespace(t, admin, false), newNamespace(t, admin, true)
-	if err := as(controllerUser).Create(ctx, nginxSwaps(ns)); err != nil {
+	ns, left, empty := newNamespace(t, admin, true), newNamespace(t, admin, true), newNamespace(t, admin, true)
+	if err := errors.Join(as(controllerUser).Create(ctx, nginxSwaps(ns)), as(controllerUser).Create(ctx, nginxSwaps(left))); err != nil {
 		t.Fatal(err)
 	}
 	images := func(pod *corev1.Pod) string {
@@ -252,27 +252,37 @@ func TestAdmissionSwapsOnlyWhatIsSelected(t *testing.T) {
 		return strings.Join(out, " ")
 	}
 	const envoy = " envoy:1.30.0"
+	expectImages := func(name string, pod *corev1.Pod, want string) {
+		t.Helper()
+		eventually(t, func() string {
+			if got := images(pod.DeepCopy()); got != want {
+				return name + ": runs " + got + ", want " + want
+			}
+			return ""
+		})
+	}
+	// First, so that a pod that isn't swapped below isn't just too early.
+	for _, ns := range []string{ns, left} {
+		expectImages("short name", testPod(ns, nil, "", "nginx:1.25.3"), patchedNginx+envoy)
+	}
+	if err := admin.Patch(ctx, &corev1.Namespace{Name: left}, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":null}}`))); err != nil {
+		t.Fatal(err)
+	}
 	notOptedIn := testPod(ns, nil, "", "nginx:1.25.3")
 	notOptedIn.Labels = nil
 	for name, tc := range map[string]struct {
 		pod  *corev1.Pod
 		want string
 	}{
-		"short name":           {testPod(ns, nil, "", "nginx:1.25.3"), patchedNginx + envoy},
 		"long name":            {testPod(ns, nil, "", "docker.io/library/nginx:1.25.3"), patchedNginx + envoy},
 		"init container":       {testPod(ns, nil, "nginx:1.25.3", "redis:7.2.3"), patchedNginx + " redis:7.2.3" + envoy},
 		"another tag":          {testPod(ns, nil, "", "nginx:1.25.4"), "nginx:1.25.4" + envoy},
 		"pod not opted in":     {notOptedIn, "nginx:1.25.3" + envoy},
-		"namespace not":        {testPod(closed, nil, "", "nginx:1.25.3"), "nginx:1.25.3" + envoy},
+		"namespace opted out":  {testPod(left, nil, "", "nginx:1.25.3"), "nginx:1.25.3" + envoy},
 		"no SwapList":          {testPod(empty, nil, "", "nginx:1.25.3"), "nginx:1.25.3" + envoy},
 		"already swapped once": {testPod(ns, map[string]string{v1alpha1.AnnotationSwapped: "web=redis:7.2.3"}, "", "nginx:1.25.3"), "nginx:1.25.3" + envoy},
 	} {
-		eventually(t, func() string {
-			if got := images(tc.pod.DeepCopy()); got != tc.want {
-				return name + ": runs " + got + ", want " + tc.want
-			}
-			return ""
-		})
+		expectImages(name, tc.pod, tc.want)
 	}
 	pod := testPod(ns, nil, "nginx:1.25.3", "nginx:1.25.3")
 	if err := admin.Create(ctx, pod, client.DryRunAll); err != nil {
@@ -287,12 +297,7 @@ func TestAdmissionSwapsOnlyWhatIsSelected(t *testing.T) {
 	if err := errors.Join(admin.Create(ctx, old), as(controllerUser).Create(ctx, nginxSwaps(empty))); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, func() string { // until the SwapList is in use
-		if got := images(testPod(empty, nil, "", "nginx:1.25.3")); got != patchedNginx+envoy {
-			return "new pod runs " + got
-		}
-		return ""
-	})
+	expectImages("new pod", testPod(empty, nil, "", "nginx:1.25.3"), patchedNginx+envoy) // the SwapList is in use
 	before := client.MergeFrom(old.DeepCopy())
 	old.Labels["touched"] = "true"
 	if err := admin.Patch(ctx, old, before); err != nil || old.Spec.Containers[0].Image != "nginx:1.25.3" {
