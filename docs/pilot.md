@@ -1,0 +1,75 @@
+# Pilot
+
+What to run before deciding how patches reach teams, and what a first run on kind showed.
+
+## Decision so far
+
+Patches reach teams through auto-merged PRs first: the cluster finds, builds, verifies and signs patches, and a bot puts
+the patched digest in each team's deployment config. Git then shows what runs, and the deploy tools teams already have
+do the rollout and the rollback. Swapping images at admission stays experimental. It's worth the extra machinery only if
+the pilot shows that PRs are too slow.
+
+The PR automation isn't built. It depends on where teams keep their deployment config and which bot they use.
+
+## Run it
+
+Use a non-production cluster. Neither step changes a running workload.
+
+1. **Report only.** Deploy with `MODE=report-only`, then label namespaces `copa.sh/patching=enabled` and pod templates
+   `copa.sh/rollout=enabled`. Adding the pod-template label restarts those pods once.
+
+   ```sh
+   kubectl get sourceimages
+   ```
+
+   This shows which images have fixes waiting. It doesn't show whether Copa can apply them.
+2. **Build, without rolling out.** Deploy with `MODE=builder`, and leave namespaces without `copa.sh/approval=automatic`.
+   Patches are built, verified and signed, and every rollout stops at `AwaitingApproval`.
+
+   ```sh
+   kubectl get patchbuilds -n copa-builder
+   kubectl get sourceimages -o custom-columns='IMAGE:.status.references[0],PATCH:.status.current.tag,GAP:.status.gap'
+   ```
+
+`hack/deploy.sh` is written for kind. Another cluster needs its own registry, identities and node pool; see
+[design.md](design.md).
+
+## Measure
+
+| Question | How |
+| --- | --- |
+| How many images can be patched? | Sources with a verified patch, out of those with fixes. Group the rest by reason |
+| How long is a fix available before it runs, today? | From the distro's fix to the pod's start, for a sample of recent PRs: time to open, to merge, to deploy |
+| How much of that would auto-merge remove? | The time to merge, plus any wait for a scheduled scan |
+
+Report images as patched or not, rather than by number of findings. Counts are dominated by packages that don't run.
+
+Use admission swaps only if the time left with auto-merged PRs is still longer than your patching deadline, and the
+platform may choose an image that Git doesn't show.
+
+## First run, December 2026
+
+20 public images from late 2023 on kind, `linux/amd64`, Copa 0.16.0. They were picked by hand, so the share says little
+about another cluster.
+
+| Result | Images |
+| --- | --- |
+| Patched, no fixable OS findings left (13) | Argo CD, Grafana, httpd, MariaDB, memcached, nginx (Debian, Alpine), Node (Alpine), Python slim, RabbitMQ, Redis (Debian, Alpine), Traefik |
+| No OS packages to patch (2) | BusyBox, Prometheus |
+| Copa failed (3) | MySQL: Copa refuses Oracle Linux. HAProxy, CoreDNS: Debian 11's `busybox-static` update returns 404 |
+| Skipped by mistake (2) | `postgres:16.1`, `ubi9/nginx-122:1-45`: taken for floating tags |
+
+After that was fixed, a second run tried the last two:
+
+| Image | Result |
+| --- | --- |
+| `postgres:16.1` | Patched, which makes 14 of 20 |
+| `ubi9/nginx-122:1-45` | Verification refused the patch: the update pulled in `gawk-all-langpacks`, which has a finding (CVE-2023-4156) the source image doesn't. `--allow-new-vulnerabilities` accepts such patches, for every image |
+
+Scanning took 5 minutes, and builds 26 to 126 seconds each, four at a time.
+
+- **Counts mislead.** `redis:7.2.3` has 10,374 fixable findings, 10,073 of them in `linux-libc-dev`, kernel headers that
+  aren't running code.
+- **Two-part versions** such as `16.1` are now compared with the repository's other tags instead of always skipped.
+- **A rate limit looked like a gap.** One scan hit the registry's quota, and would have waited a day for the next try.
+  Failed builds are now retried after 10 minutes, then at doubling intervals up to the rescan interval.

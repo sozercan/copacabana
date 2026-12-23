@@ -4,7 +4,7 @@ Prototype of in-cluster Copa OS patching: find the images opted-in workloads run
 [Copa](https://github.com/project-copacetic/copacetic) in isolated Jobs, verify and sign the result, and roll
 approved patches out through a MutatingAdmissionPolicy, without changing the image in Git.
 
-Design: [docs/design.md](docs/design.md). Implementation sketch: [docs/implementation.md](docs/implementation.md).
+Pilot guide and first results: [docs/pilot.md](docs/pilot.md). Design: [docs/design.md](docs/design.md). Implementation sketch: [docs/implementation.md](docs/implementation.md).
 Diagram: [docs/how-it-works.html](docs/how-it-works.html) (uses host theme variables, so it renders plainly on its own).
 
 **Status: prototype.** It runs end to end on kind. It isn't hardened, and the limits below matter.
