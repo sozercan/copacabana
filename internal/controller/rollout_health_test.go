@@ -34,7 +34,8 @@ func webPod(name, restartedAt, swapped string, cs ...corev1.Container) *corev1.P
 		Name: name, Namespace: "team", Labels: map[string]string{"app": "web", v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue}, Annotations: map[string]string{
 			v1alpha1.AnnotationRestartedAt: restartedAt, v1alpha1.AnnotationSwapped: swapped,
 		},
-		Spec: corev1.PodSpec{Containers: cs},
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-1", Controller: new(true)}},
+		Spec:            corev1.PodSpec{Containers: cs},
 	}
 	for _, c := range cs {
 		p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, corev1.ContainerStatus{Name: c.Name, ImageID: c.Image})
@@ -298,9 +299,11 @@ func TestPodThatLostItsLabelIsChecked(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		lost  bool
+		job   bool // whether a Job's pod matches the Deployment's selector
 		asked int
 		want  string
-	}{{"labelled", false, 0, ""}, {"lost its label", true, 1, "containers restarted"}} {
+	}{{"labelled", false, false, 0, ""}, {"lost its label", true, false, 1, "containers restarted"},
+		{"a Job's pod in its place", true, true, 1, "containers restarted"}} {
 		c, ro := soaking(t, 2, 2, 0)
 		ro.Status.Workloads[0].RestartBaseline = new(int32(0))
 		var d appsv1.Deployment
@@ -318,6 +321,13 @@ func TestPodThatLostItsLabelIsChecked(t *testing.T) {
 		}
 		if err := c.Create(t.Context(), second); err != nil {
 			t.Fatal(err)
+		}
+		if tc.job {
+			job := webPod("job", "", "", corev1.Container{Name: "job", Image: "example.com/job:1"})
+			job.OwnerReferences[0].Kind = "Job"
+			if err := c.Create(t.Context(), job); err != nil {
+				t.Fatal(err)
+			}
 		}
 		api, asked := c.Client.(client.WithWatch), 0
 		c.live = interceptor.NewClient(api, interceptor.Funcs{

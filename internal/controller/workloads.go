@@ -163,7 +163,8 @@ func (r *rolloutPass) podsOf(d *appsv1.Deployment) []corev1.Pod {
 	pods := list[corev1.PodList](r.pass, r.Client, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}).Items
 	running := 0
 	for _, pod := range pods {
-		if pod.DeletionTimestamp == nil && pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded {
+		owner := metav1.GetControllerOf(&pod) // other pods can match the selector too, such as a Job's
+		if owner != nil && owner.Kind == "ReplicaSet" && pod.DeletionTimestamp == nil && pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded {
 			running++
 		}
 	}
