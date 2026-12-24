@@ -332,7 +332,7 @@ func TestScaledToZeroProvesNothing(t *testing.T) {
 		watched.Name, watched.Status.Phase = "watched", v1alpha1.RolloutRestarting
 		watched.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "w", UID: "w", Phase: v1alpha1.WorkloadRestarting, ReadySince: new(metav1.Now())}}
 		p := look(t, c, ro)
-		if got := p.trying([]v1alpha1.PatchRollout{*ro, *watched}) == 0; got != tc.want {
+		if got := p.trying([]*v1alpha1.PatchRollout{ro, watched}) == 0; got != tc.want {
 			t.Errorf("%s: proven %v, want %v", tc.name, got, tc.want)
 		}
 	}
