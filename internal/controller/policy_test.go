@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -163,6 +164,64 @@ func groupsOf(user string) []string {
 		return []string{"system:serviceaccounts", "system:serviceaccounts:" + ns, "system:authenticated"}
 	}
 	return []string{"system:authenticated"}
+}
+
+// The cache leaves out other teams' pods, and has all that rollouts, missed swaps and Jobs are checked with.
+func TestCachedPods(t *testing.T) {
+	cfg, admin := deployedConfig(t), connect(t)("")
+	optedIn := map[string]string{v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue}
+	a, b := newNamespace(t, admin, true), newNamespace(t, admin, false)
+	names := map[string]bool{}
+	for _, tc := range []struct {
+		name, namespace string
+		labels          map[string]string
+		cached          bool
+	}{
+		{"cached-opted-in", a, optedIn, true},
+		{"cached-after-opting-out", b, optedIn, true}, // the namespace; recovery can still be waiting for it
+		{"cached-build", cfg.BuilderNamespace, map[string]string{batchv1.JobNameLabel: "build"}, true},
+		{"cached-verify", cfg.VerifierNamespace, map[string]string{batchv1.JobNameLabel: "verify"}, true},
+		{"cached-not", a, map[string]string{"app": "web"}, false},
+	} {
+		pod := &corev1.Pod{Name: tc.name, Namespace: tc.namespace, Labels: tc.labels, Spec: corev1.PodSpec{
+			SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: new(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
+			Containers: []corev1.Container{{Name: "c", Image: "example.com/app:1", SecurityContext: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: new(false), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}}}}}
+		if err := admin.Create(t.Context(), pod); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = admin.Delete(context.Background(), pod) })
+		if tc.cached {
+			names[tc.name] = true
+		}
+	}
+	server, err := startServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := cfg.CacheOptions()
+	options.Scheme = testScheme(t)
+	pods, err := cache.New(server, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = pods.Start(t.Context()) }()
+	var found corev1.PodList
+	if !pods.WaitForCacheSync(t.Context()) {
+		t.Fatal("the cache didn't start")
+	}
+	if err := pods.List(t.Context(), &found); err != nil {
+		t.Fatal(err)
+	}
+	for _, pod := range found.Items {
+		if strings.HasPrefix(pod.Name, "cached-") && !names[pod.Name] {
+			t.Errorf("%s/%s is cached, or twice", pod.Namespace, pod.Name)
+		}
+		delete(names, pod.Name)
+	}
+	if len(names) > 0 {
+		t.Errorf("not cached: %v", names)
+	}
 }
 
 func newNamespace(t *testing.T, admin client.Client, optedIn bool) string {

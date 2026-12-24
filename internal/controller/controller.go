@@ -16,10 +16,12 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -158,6 +160,20 @@ func New(c client.Client, live client.Reader, cfg *Config, reg *registry.Client,
 	}
 	out.recheck = out.recheckPatch
 	return out
+}
+
+// CacheOptions returns what the controller keeps in memory. That's every object of the kinds it watches, but of pods,
+// which are by far the most, only those it looks at: opted-in ones, and those of its own Jobs.
+func (c *Config) CacheOptions() cache.Options {
+	optedIn := labels.SelectorFromSet(labels.Set{v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue})
+	return cache.Options{
+		DefaultTransform: cache.TransformStripManagedFields(),
+		ByObject: map[client.Object]cache.ByObject{&corev1.Pod{}: {Namespaces: map[string]cache.Config{
+			cache.AllNamespaces: {LabelSelector: optedIn},
+			c.BuilderNamespace:  {},
+			c.VerifierNamespace: {},
+		}}},
+	}
 }
 
 // SetupWithManager registers what the configured mode needs.
