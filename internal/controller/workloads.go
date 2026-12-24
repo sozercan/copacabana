@@ -152,14 +152,25 @@ func replicas(d *appsv1.Deployment) int32 {
 	return *d.Spec.Replicas
 }
 
-// podsOf lists a Deployment's pods.
+// podsOf lists a Deployment's pods. The cache only has those with the opt-in label, see CacheOptions. A pod can lose it and
+// go on running the patch, so if the Deployment has more pods than the cache shows, this asks the API server.
 func (r *rolloutPass) podsOf(d *appsv1.Deployment) []corev1.Pod {
 	var selector labels.Selector
 	r.do(func() (err error) {
 		selector, err = metav1.LabelSelectorAsSelector(d.Spec.Selector)
 		return err
 	})
-	return list[corev1.PodList](r.pass, r.Client, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}).Items
+	pods := list[corev1.PodList](r.pass, r.Client, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}).Items
+	running := 0
+	for _, pod := range pods {
+		if pod.DeletionTimestamp == nil && pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded {
+			running++
+		}
+	}
+	if running >= int(d.Status.Replicas) {
+		return pods
+	}
+	return list[corev1.PodList](r.pass, r.live, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}).Items
 }
 
 // ranCandidate reports whether any pod of a workload was admitted with the candidate.

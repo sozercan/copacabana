@@ -31,7 +31,7 @@ const (
 // webPod is a running pod of Deployment web, created by the restart at restartedAt.
 func webPod(name, restartedAt, swapped string, cs ...corev1.Container) *corev1.Pod {
 	p := &corev1.Pod{
-		Name: name, Namespace: "team", Labels: map[string]string{"app": "web"}, Annotations: map[string]string{
+		Name: name, Namespace: "team", Labels: map[string]string{"app": "web", v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue}, Annotations: map[string]string{
 			v1alpha1.AnnotationRestartedAt: restartedAt, v1alpha1.AnnotationSwapped: swapped,
 		},
 		Spec: corev1.PodSpec{Containers: cs},
@@ -290,6 +290,56 @@ func TestRestartSlotIsFreedWhenReady(t *testing.T) {
 			t.Errorf("%s: %v, %v", tc.name, got, p.err)
 		}
 		p.release()
+	}
+}
+
+// The cache leaves out pods without the opt-in label. One that lost it is still checked, and only then is the API server asked.
+func TestPodThatLostItsLabelIsChecked(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		lost  bool
+		asked int
+		want  string
+	}{{"labelled", false, 0, ""}, {"lost its label", true, 1, "containers restarted"}} {
+		c, ro := soaking(t, 2, 2, 0)
+		ro.Status.Workloads[0].RestartBaseline = new(int32(0))
+		var d appsv1.Deployment
+		if err := c.Get(t.Context(), client.ObjectKey{Namespace: "team", Name: "web"}, &d); err != nil {
+			t.Fatal(err)
+		}
+		d.Status.Replicas = 2
+		if err := c.Status().Update(t.Context(), &d); err != nil {
+			t.Fatal(err)
+		}
+		second := webPod("second", restartT, "web="+src, corev1.Container{Name: "web", Image: wantRef})
+		if tc.lost {
+			delete(second.Labels, v1alpha1.LabelWorkloadOptIn)
+			second.Status.ContainerStatuses[0].RestartCount = 1
+		}
+		if err := c.Create(t.Context(), second); err != nil {
+			t.Fatal(err)
+		}
+		api, asked := c.Client.(client.WithWatch), 0
+		c.live = interceptor.NewClient(api, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := l.(*corev1.PodList); ok {
+					asked++
+				}
+				return c.List(ctx, l, opts...)
+			},
+		})
+		c.Client = interceptor.NewClient(api, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+				err := c.List(ctx, l, opts...)
+				if pods, ok := l.(*corev1.PodList); ok {
+					pods.Items = slices.DeleteFunc(pods.Items, func(p corev1.Pod) bool { return p.Labels[v1alpha1.LabelWorkloadOptIn] == "" })
+				}
+				return err
+			},
+		})
+		if failed := soakCheck(t, c, ro); tc.want == "" && failed != "" || !strings.Contains(failed, tc.want) || asked != tc.asked {
+			t.Errorf("%s: %q after asking %d times, want %q and %d", tc.name, failed, asked, tc.want, tc.asked)
+		}
 	}
 }
 
