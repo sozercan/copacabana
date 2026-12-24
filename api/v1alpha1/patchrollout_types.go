@@ -63,6 +63,10 @@ type RolloutWorkload struct {
 	// ReadySince is when every new pod was ready and running the expected image.
 	// +optional
 	ReadySince *metav1.Time `json:"readySince,omitempty"`
+	// WithoutPods is true if the Deployment was scaled to zero at some point since ReadySince. Being healthy then says
+	// nothing about the patch.
+	// +optional
+	WithoutPods bool `json:"withoutPods,omitempty"`
 	// UnavailableSince is when the workload was last seen dropping below its desired replicas during the soak.
 	// +optional
 	UnavailableSince *metav1.Time  `json:"unavailableSince,omitempty"`

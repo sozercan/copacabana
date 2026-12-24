@@ -190,6 +190,11 @@ spec:
                         seen dropping below its desired replicas during the soak.
                       format: date-time
                       type: string
+                    withoutPods:
+                      description: |-
+                        WithoutPods is true if the Deployment was scaled to zero at some point since ReadySince. Being healthy then says
+                        nothing about the patch.
+                      type: boolean
                   required:
                   - name
                   - phase

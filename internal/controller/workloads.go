@@ -240,6 +240,7 @@ func (r *rolloutPass) advance(w *v1alpha1.RolloutWorkload, want target) {
 	case teamDeployed(d, w): // don't fight it
 		set(w, v1alpha1.WorkloadSuperseded, "team deployed during the rollout")
 	default:
+		w.WithoutPods = withoutPods(d, w)
 		r.followRestart(d, w, want)
 	}
 }
@@ -332,12 +333,17 @@ func (r *rolloutPass) trying(rollouts []v1alpha1.PatchRollout) int {
 		for _, w := range r.exposed(&ro) {
 			workloads[w.UID] = true
 		}
-		healthy = healthy || slices.ContainsFunc(ro.Status.Workloads, func(w v1alpha1.RolloutWorkload) bool { return w.Phase == v1alpha1.WorkloadHealthy })
+		healthy = healthy || slices.ContainsFunc(ro.Status.Workloads, func(w v1alpha1.RolloutWorkload) bool { return w.Phase == v1alpha1.WorkloadHealthy && !w.WithoutPods })
 	}
 	if healthy && !backedOut {
 		return 0
 	}
 	return len(workloads)
+}
+
+// withoutPods reports whether a Deployment is scaled to zero, or was since its workload became ready.
+func withoutPods(d *appsv1.Deployment, w *v1alpha1.RolloutWorkload) bool {
+	return replicas(d) == 0 || w.WithoutPods && w.ReadySince != nil
 }
 
 // followRestart writes a decided restart to the Deployment, and then watches its new pods become and stay healthy.

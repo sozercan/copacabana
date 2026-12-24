@@ -293,6 +293,51 @@ func TestRestartSlotIsFreedWhenReady(t *testing.T) {
 	}
 }
 
+// A Deployment that had no pods for part of the healthy period is done, but doesn't show that the patch works.
+func TestScaledToZeroProvesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after int32 // replicas early in the healthy period and at its end
+		want          bool  // whether the patch may go further
+	}{{"has pods", 1, 1, true}, {"scaled to zero", 0, 0, false}, {"scaled down", 1, 0, false}, {"scaled up", 0, 1, false}} {
+		c, ro := soaking(t, 1, 1, 0)
+		c.config.HealthyFor, c.config.MaxConcurrentRestarts = time.Minute, 1
+		ro.Status.Phase, ro.Status.Workloads[0].Phase = v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting
+		scale := func(replicas int32) {
+			t.Helper()
+			var d appsv1.Deployment
+			if err := c.Get(t.Context(), client.ObjectKey{Namespace: "team", Name: "web"}, &d); err != nil {
+				t.Fatal(err)
+			}
+			metav1.SetMetaDataAnnotation(&d.Spec.Template.ObjectMeta, v1alpha1.AnnotationRestartedAt, restartT)
+			d.Spec.Replicas = &replicas
+			if err := c.Update(t.Context(), &d); err != nil {
+				t.Fatal(err)
+			}
+			d.Status = appsv1.DeploymentStatus{Replicas: replicas, UpdatedReplicas: replicas, AvailableReplicas: replicas, ObservedGeneration: d.Generation}
+			if err := c.Status().Update(t.Context(), &d); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w := &ro.Status.Workloads[0]
+		w.RestartedAt, w.ReadySince = restartT, new(metav1.Now())
+		scale(tc.before)
+		progress(t, c, ro, targetOf(ro.Spec.Candidate))
+		w.ReadySince = new(metav1.NewTime(ago(time.Hour)))
+		scale(tc.after)
+		if failed := progress(t, c, ro, targetOf(ro.Spec.Candidate)); failed != "" || w.Phase != v1alpha1.WorkloadHealthy {
+			t.Fatalf("%s: %s, %s (%s)", tc.name, failed, w.Phase, w.Message)
+		}
+		watched := rollout()
+		watched.Name, watched.Status.Phase = "watched", v1alpha1.RolloutRestarting
+		watched.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "w", UID: "w", Phase: v1alpha1.WorkloadRestarting, ReadySince: new(metav1.Now())}}
+		p := look(t, c, ro)
+		if got := p.trying([]v1alpha1.PatchRollout{*ro, *watched}) == 0; got != tc.want {
+			t.Errorf("%s: proven %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // admit makes dry-run pod creates return image, or err.
 func admit(r *Controller, image string, err error) {
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
