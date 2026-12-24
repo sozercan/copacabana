@@ -145,9 +145,10 @@ type Controller struct {
 	recheck  func(ctx context.Context, patch v1alpha1.PatchRef, sourceDigest string, platforms []v1alpha1.PlatformDigest) error
 	starting sync.Mutex // see pass.hold
 
-	resolved memo[*registry.Resolved]
-	public   memo[bool]
-	exact    memo[bool]
+	resolved  memo[*registry.Resolved]
+	public    memo[bool]
+	exact     memo[bool]
+	builtFrom memo[string] // see isForAnother
 }
 
 // New returns a controller.
@@ -157,6 +158,8 @@ func New(c client.Client, live client.Reader, cfg *Config, reg *registry.Client,
 		resolved: newMemo[*registry.Resolved](cfg.ResolveInterval, cfg.ResolveInterval),
 		public:   newMemo[bool](cfg.ResolveInterval, cfg.ResolveInterval),
 		exact:    newMemo[bool](exactTagInterval, cfg.ResolveInterval),
+		// A failure isn't kept, so that a lookup that ran out of time goes on where it stopped.
+		builtFrom: newMemo[string](builtFromInterval, 0),
 	}
 	out.recheck = out.recheckPatch
 	return out

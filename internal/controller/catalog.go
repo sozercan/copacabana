@@ -21,6 +21,9 @@ import (
 // registryTimeout limits one lookup, so that a registry that stops answering doesn't hold up every other image.
 const registryTimeout = time.Minute
 
+// builtFromInterval is how long it's remembered which source a patch under another name was built from.
+const builtFromInterval = time.Hour
+
 // errRejected means a patch was read and can't be used: it isn't signed with the key trusted now, its attestation
 // doesn't match it, or it doesn't cover a platform that's required now. Reading it again won't change that.
 var errRejected = errors.New("patch rejected")
@@ -64,6 +67,9 @@ func (c *Controller) latestPatch(ctx context.Context, src v1alpha1.SourceImageSp
 	// A bad revision mustn't hide an older good one, so verification continues past failures.
 	var rejected []error
 	for _, r := range revisions {
+		if r.name != 0 && c.isForAnother(ctx, repo+":"+r.tag, src.Digest) {
+			continue
+		}
 		patch, err := c.verifyPatch(ctx, repo+":"+r.tag, r.tag, src.Digest, src.Platforms)
 		switch {
 		case err == nil && rejected != nil:
@@ -75,6 +81,24 @@ func (c *Controller) latestPatch(ctx context.Context, src v1alpha1.SourceImageSp
 		}
 	}
 	return nil, errors.Join(rejected...)
+}
+
+// isForAnother reports whether a tag is known to be a patch of another source. That's remembered: revisions pile up, and
+// a source that has no patch, such as one with nothing to fix, goes through those of every tag of its repository each
+// time. Don't ask about tags under the source's own name, which is where its next patch appears.
+func (c *Controller) isForAnother(ctx context.Context, ref, sourceDigest string) bool {
+	builtFrom, err := c.builtFrom.get(ctx, ref, func(ctx context.Context) (string, error) {
+		desc, err := c.registry.Get(ctx, ref)
+		if err != nil || !desc.MediaType.IsIndex() {
+			return "", err
+		}
+		index, err := v1.ParseIndexManifest(bytes.NewReader(desc.Manifest))
+		if err != nil {
+			return "", err
+		}
+		return index.Annotations[v1alpha1.IndexAnnotationSourceDigest], nil
+	})
+	return err == nil && builtFrom != "" && builtFrom != sourceDigest
 }
 
 // recheckPatch verifies a patch that was found earlier. The trusted key can have changed since. The error is errRejected
