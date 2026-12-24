@@ -2,10 +2,17 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	ggcrregistry "github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,6 +21,7 @@ import (
 
 	"github.com/sozercan/copacabana/api/v1alpha1"
 	"github.com/sozercan/copacabana/internal/imageref"
+	"github.com/sozercan/copacabana/internal/registry"
 )
 
 // A patch that already succeeded is rolled out again only when its reference moved to other content and came back.
@@ -215,5 +223,55 @@ func TestIncompletePatchIsDropped(t *testing.T) {
 		if patch, err := newPass(c).currentPatch(si); patch != nil || err != nil || (si.Status.Current != nil) != tc.kept {
 			t.Errorf("covers %v: current %v, %v", tc.covers, si.Status.Current, err)
 		}
+	}
+}
+
+// Images are looked up at the same time, and one that can't be read doesn't affect the others.
+func TestInventoryLooksUpInParallel(t *testing.T) {
+	const images = maxLookups
+	var waiting atomic.Int32
+	all := make(chan struct{})
+	store := ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0)))
+	var measuring atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if measuring.Load() && strings.HasSuffix(r.URL.Path, "/manifests/1.0.0") {
+			if waiting.Add(1) == images {
+				close(all)
+			}
+			select {
+			case <-all:
+			case <-time.After(10 * time.Second):
+				t.Error("lookups wait for each other")
+			}
+		}
+		store.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	reg := registry.New(host)
+	var objs []client.Object
+	for i := range images {
+		image := fmt.Sprintf("%s/app%d:1.0.0", host, i)
+		if i > 0 { // the first one doesn't exist
+			content, err := random.Image(64, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.Push(t.Context(), image, content); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d := optedInWeb(fmt.Sprintf("web%d", i), fmt.Sprintf("u%d", i))
+		d.Spec.Template.Spec.Containers[0].Image = image
+		objs = append(objs, d)
+	}
+	c := newController(t, objs...)
+	c.registry = reg
+	measuring.Store(true)
+	if _, err := c.reconcileInventory(t.Context(), reconcile.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(list[v1alpha1.SourceImageList](newPass(c), c).Items); got != images-1 {
+		t.Errorf("%d SourceImages, want %d", got, images-1)
 	}
 }

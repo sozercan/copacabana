@@ -143,7 +143,6 @@ type Controller struct {
 	recheck  func(ctx context.Context, patch v1alpha1.PatchRef, sourceDigest string, platforms []v1alpha1.PlatformDigest) error
 	starting sync.Mutex // see pass.hold
 
-	// Used by the inventory only, which runs one pass at a time.
 	resolved memo[*registry.Resolved]
 	public   memo[bool]
 	exact    memo[bool]
@@ -184,7 +183,7 @@ func (c *Controller) SetupWithManager(mgr ctrl.Manager) error {
 				}
 				return client.ObjectKey{Name: ro.Spec.SourceImage}
 			})).
-			WithOptions(workers(2)).
+			WithOptions(workers(maxLookups)).
 			Complete(reconcileStatus(c, (*pass).stepSource)),
 	}
 	if c.config.Mode != ModeConsumer {
@@ -230,8 +229,9 @@ func workers(n int) controller.Options {
 	}
 }
 
-// memo remembers the results of slow lookups by key. It isn't safe for concurrent use.
+// memo remembers the results of slow lookups by key.
 type memo[V any] struct {
+	mu         *sync.Mutex   // for entries; not held during a lookup
 	ttl, retry time.Duration // how long a result and a failure are kept
 	entries    map[string]remembered[V]
 }
@@ -243,12 +243,14 @@ type remembered[V any] struct {
 }
 
 func newMemo[V any](ttl, retry time.Duration) memo[V] {
-	return memo[V]{ttl: ttl, retry: retry, entries: map[string]remembered[V]{}}
+	return memo[V]{mu: &sync.Mutex{}, ttl: ttl, retry: retry, entries: map[string]remembered[V]{}}
 }
 
 // get looks key up again if what's remembered has expired. When that fails, it returns the last value with the error.
 func (m memo[V]) get(ctx context.Context, key string, lookUp func(context.Context) (V, error)) (V, error) {
+	m.mu.Lock()
 	last := m.entries[key]
+	m.mu.Unlock()
 	if time.Now().Before(last.expires) {
 		return last.value, last.err
 	}
@@ -259,6 +261,8 @@ func (m memo[V]) get(ctx context.Context, key string, lookUp func(context.Contex
 	if err != nil {
 		next = remembered[V]{value: last.value, err: err, expires: time.Now().Add(m.retry)}
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.entries[key] = next
 	return next.value, next.err
 }
