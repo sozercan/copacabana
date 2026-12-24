@@ -286,7 +286,7 @@ func (r *rolloutPass) restartAllowed(uid string) bool {
 		if !restarting[uid] && len(restarting) >= r.config.MaxConcurrentRestarts {
 			return false
 		}
-		if !r.recovering() && (byAnother || trying(rollouts, r.candidate.Digest) >= r.config.MaxConcurrentRestarts) {
+		if !r.recovering() && (byAnother || r.trying(rollouts) >= r.config.MaxConcurrentRestarts) {
 			return false
 		}
 	}
@@ -302,18 +302,34 @@ func restartingWorkloads(ro *v1alpha1.PatchRollout) []v1alpha1.RolloutWorkload {
 	return slices.DeleteFunc(slices.Clone(ro.Status.Workloads), func(w v1alpha1.RolloutWorkload) bool { return w.Phase != v1alpha1.WorkloadRestarting })
 }
 
-// trying returns how many workloads are being moved to a patch that isn't known to work: none has stayed healthy on it
-// yet, or it was backed out somewhere. It returns 0 for a patch that is. Those that are recovering from it count as
-// well, or each workload it breaks would make room for the next.
-func trying(rollouts []v1alpha1.PatchRollout, patch string) int {
+// exposed returns the workloads that may run a rollout's candidate and haven't stayed healthy on it. Until they have
+// recovered, those it broke count as well, or each of them would make room for the next.
+func (r *rolloutPass) exposed(ro *v1alpha1.PatchRollout) []v1alpha1.RolloutWorkload {
+	if ro.Status.Phase != v1alpha1.RolloutRollingBack {
+		return restartingWorkloads(ro)
+	}
+	var ns corev1.Namespace
+	if !r.get(&ns, "", ro.Namespace) || ns.Labels[v1alpha1.LabelNamespaceOptIn] != v1alpha1.OptInValue {
+		return nil // recovery is paused, maybe for good, and mustn't hold up the patch everywhere else
+	}
+	on := []v1alpha1.WorkloadPhase{v1alpha1.WorkloadRestarting, v1alpha1.WorkloadHealthy, v1alpha1.WorkloadFailed}
+	if ro.Status.Restored != "" { // see listForRecovery
+		on = []v1alpha1.WorkloadPhase{v1alpha1.WorkloadRestarting, v1alpha1.WorkloadPending}
+	}
+	return slices.DeleteFunc(slices.Clone(ro.Status.Workloads), func(w v1alpha1.RolloutWorkload) bool { return !slices.Contains(on, w.Phase) })
+}
+
+// trying returns how many workloads are exposed to this rollout's patch if it isn't known to work: none has stayed
+// healthy on it yet, or it was backed out somewhere. It returns 0 for a patch that is.
+func (r *rolloutPass) trying(rollouts []v1alpha1.PatchRollout) int {
 	workloads, healthy, backedOut := map[string]bool{}, false, false
 	for _, ro := range rollouts {
-		if ro.Spec.Candidate.Digest != patch {
+		if ro.Spec.Candidate.Digest != r.candidate.Digest {
 			continue
 		}
 		backedOut = backedOut || slices.Contains([]v1alpha1.RolloutPhase{
 			v1alpha1.RolloutRollingBack, v1alpha1.RolloutRolledBack, v1alpha1.RolloutRecoveryFailed}, ro.Status.Phase)
-		for _, w := range restartingWorkloads(&ro) {
+		for _, w := range r.exposed(&ro) {
 			workloads[w.UID] = true
 		}
 		healthy = healthy || slices.ContainsFunc(ro.Status.Workloads, func(w v1alpha1.RolloutWorkload) bool { return w.Phase == v1alpha1.WorkloadHealthy })

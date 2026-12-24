@@ -247,6 +247,10 @@ func TestRestartSlotIsFreedWhenReady(t *testing.T) {
 	}
 	watched := one("watched", candidateDigest, v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting, ready)
 	healthy := one("healthy", candidateDigest, v1alpha1.RolloutSoaking, v1alpha1.WorkloadHealthy, ready)
+	recovering := one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadPending, nil)
+	recovering.Status.Restored = pinnedSrc
+	paused := recovering.DeepCopy()
+	paused.Namespace = "opted-out"
 	for _, tc := range []struct {
 		name   string
 		phase  v1alpha1.RolloutPhase
@@ -265,6 +269,12 @@ func TestRestartSlotIsFreedWhenReady(t *testing.T) {
 			[]client.Object{watched, healthy, one("b", candidateDigest, v1alpha1.RolloutRolledBack, v1alpha1.WorkloadHealthy, ready)}, false},
 		{"a workload recovers from this patch", v1alpha1.RolloutRestarting,
 			[]client.Object{one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadRestarting, ready)}, false},
+		{"a workload just failed on this patch", v1alpha1.RolloutRestarting,
+			[]client.Object{one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadFailed, ready)}, false},
+		{"one that never got this patch", v1alpha1.RolloutRestarting,
+			[]client.Object{one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadPending, nil)}, true},
+		{"a workload waits to recover from this patch", v1alpha1.RolloutRestarting, []client.Object{recovering}, false},
+		{"recovery is paused, maybe for good", v1alpha1.RolloutRestarting, []client.Object{paused, &corev1.Namespace{Name: "opted-out"}}, true},
 		{"healthy again after going back proves nothing", v1alpha1.RolloutRestarting,
 			[]client.Object{watched, one("b", candidateDigest, v1alpha1.RolloutRolledBack, v1alpha1.WorkloadHealthy, ready)}, false},
 		{"recovery leaves the patch", v1alpha1.RolloutRollingBack, []client.Object{watched}, true},
