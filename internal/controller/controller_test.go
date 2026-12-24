@@ -1,7 +1,10 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -24,6 +27,20 @@ func deployment(mu, ms intstr.IntOrString, probe bool) *appsv1.Deployment {
 			RollingUpdate: &appsv1.RollingUpdateDeployment{MaxUnavailable: &mu, MaxSurge: &ms}},
 		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{c}}},
 	}}
+}
+
+// What isn't looked up anymore is forgotten, but not the last value of something that can't be looked up right now.
+func TestMemoForgets(t *testing.T) {
+	m := newMemo[int](time.Hour, time.Minute)
+	expired := func(d time.Duration) remembered[int] { return remembered[int]{value: 7, expires: ago(d)} }
+	m.entries = map[string]remembered[int]{"gone": expired(2 * time.Hour), "failing": expired(time.Minute)}
+	down := errors.New("registry is down")
+	if v, err := m.get(t.Context(), "failing", func(context.Context) (int, error) { return 0, down }); v != 7 || !errors.Is(err, down) {
+		t.Errorf("failing: %d, %v", v, err)
+	}
+	if _, kept := m.entries["gone"]; kept || len(m.entries) != 1 {
+		t.Errorf("entries %v", m.entries)
+	}
 }
 
 func TestEligibility(t *testing.T) {

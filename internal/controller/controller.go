@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -145,10 +146,10 @@ type Controller struct {
 	recheck  func(ctx context.Context, patch v1alpha1.PatchRef, sourceDigest string, platforms []v1alpha1.PlatformDigest) error
 	starting sync.Mutex // see pass.hold
 
-	resolved  memo[*registry.Resolved]
-	public    memo[bool]
-	exact     memo[bool]
-	builtFrom memo[string] // see isForAnother
+	resolved  *memo[*registry.Resolved]
+	public    *memo[bool]
+	exact     *memo[bool]
+	builtFrom *memo[string] // see isForAnother
 }
 
 // New returns a controller.
@@ -250,9 +251,11 @@ func workers(n int) controller.Options {
 
 // memo remembers the results of slow lookups by key.
 type memo[V any] struct {
-	mu         *sync.Mutex   // for entries; not held during a lookup
 	ttl, retry time.Duration // how long a result and a failure are kept
-	entries    map[string]remembered[V]
+
+	mu      sync.Mutex // for what follows; not held during a lookup
+	entries map[string]remembered[V]
+	swept   time.Time
 }
 
 type remembered[V any] struct {
@@ -261,12 +264,12 @@ type remembered[V any] struct {
 	expires time.Time
 }
 
-func newMemo[V any](ttl, retry time.Duration) memo[V] {
-	return memo[V]{mu: &sync.Mutex{}, ttl: ttl, retry: retry, entries: map[string]remembered[V]{}}
+func newMemo[V any](ttl, retry time.Duration) *memo[V] {
+	return &memo[V]{ttl: ttl, retry: retry, entries: map[string]remembered[V]{}, swept: time.Now().Add(-ttl)}
 }
 
 // get looks key up again if what's remembered has expired. When that fails, it returns the last value with the error.
-func (m memo[V]) get(ctx context.Context, key string, lookUp func(context.Context) (V, error)) (V, error) {
+func (m *memo[V]) get(ctx context.Context, key string, lookUp func(context.Context) (V, error)) (V, error) {
 	m.mu.Lock()
 	last := m.entries[key]
 	m.mu.Unlock()
@@ -283,6 +286,11 @@ func (m memo[V]) get(ctx context.Context, key string, lookUp func(context.Contex
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.entries[key] = next
+	// What's still in use was looked up again soon after it expired, even if that failed.
+	if unused := time.Now().Add(-m.ttl); !m.swept.After(unused) {
+		maps.DeleteFunc(m.entries, func(_ string, e remembered[V]) bool { return e.expires.Before(unused) })
+		m.swept = time.Now()
+	}
 	return next.value, next.err
 }
 
