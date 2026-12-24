@@ -29,6 +29,8 @@ What this prototype doesn't do, or does in a way you should know about.
 
 - **Only Deployments are restarted.** StatefulSets and DaemonSets get the patch when their pods are recreated, and so do
   Deployments that can't be restarted safely.
+- **A patch that breaks late** can reach many workloads. Until it has stayed healthy for `--healthy-for` somewhere, at most
+  `--max-concurrent-restarts` workloads try it. After that, only the time pods take to become ready holds it back.
 - **A tag and a digest reference** to the same source roll out and back out separately.
 - **Consumer clusters** use every verified patch, not only ones that finished a soak elsewhere. Approve by hand in
   production.

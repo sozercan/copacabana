@@ -79,7 +79,7 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&c.RolloutDeadline, "rollout-deadline", 10*time.Minute, "how long a restarted Deployment has to become ready")
 	fs.DurationVar(&c.HealthyFor, "healthy-for", 2*time.Minute, "how long new pods must stay healthy before a workload counts as done")
 	fs.DurationVar(&c.Soak, "soak", 24*time.Hour, "how long patched workloads must run healthy before the patch is known-good")
-	fs.IntVar(&c.MaxConcurrentRestarts, "max-concurrent-restarts", 3, "Deployments restarting at once across the cluster")
+	fs.IntVar(&c.MaxConcurrentRestarts, "max-concurrent-restarts", 3, "Deployments restarting at once across the cluster, and Deployments that try a patch before it has stayed healthy anywhere")
 	fs.BoolVar(&c.RequireSafeStrategy, "require-safe-strategy", true, "skip Deployments without maxUnavailable 0, surge, and readiness probes")
 	fs.BoolVar(&c.AllowEmulation, "allow-emulation", false, "build platforms without matching nodes under qemu on the builder pool")
 	fs.BoolVar(&c.AllowNewVulnerabilities, "allow-new-vulnerabilities", false, "let verification pass when patching adds vulnerabilities")

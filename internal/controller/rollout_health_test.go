@@ -236,6 +236,53 @@ func TestRestartAllowedForSharedDeployment(t *testing.T) {
 	}
 }
 
+// A workload that is only being watched has no restart slot, but a patch has to prove itself before it goes further.
+func TestRestartSlotIsFreedWhenReady(t *testing.T) {
+	ready := new(metav1.Now())
+	one := func(name, patch string, phase v1alpha1.RolloutPhase, w v1alpha1.WorkloadPhase, since *metav1.Time) *v1alpha1.PatchRollout {
+		ro := rollout()
+		ro.Name, ro.Spec.Candidate.Digest, ro.Status.Phase = name, patch, phase
+		ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: name, UID: name, Phase: w, ReadySince: since}}
+		return ro
+	}
+	watched := one("watched", candidateDigest, v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting, ready)
+	healthy := one("healthy", candidateDigest, v1alpha1.RolloutSoaking, v1alpha1.WorkloadHealthy, ready)
+	for _, tc := range []struct {
+		name   string
+		phase  v1alpha1.RolloutPhase
+		others []client.Object
+		want   bool
+	}{
+		{"another patch is watched", v1alpha1.RolloutRestarting,
+			[]client.Object{one("a", otherDigest, v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting, ready)}, true},
+		{"another patch isn't ready", v1alpha1.RolloutRestarting,
+			[]client.Object{one("a", otherDigest, v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting, nil)}, false},
+		{"this patch is unproven", v1alpha1.RolloutRestarting, []client.Object{watched}, false},
+		{"this patch was healthy", v1alpha1.RolloutRestarting, []client.Object{watched, healthy}, true},
+		{"this patch is being backed out", v1alpha1.RolloutRestarting,
+			[]client.Object{watched, healthy, one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadPending, nil)}, false},
+		{"this patch was backed out", v1alpha1.RolloutRestarting,
+			[]client.Object{watched, healthy, one("b", candidateDigest, v1alpha1.RolloutRolledBack, v1alpha1.WorkloadHealthy, ready)}, false},
+		{"a workload recovers from this patch", v1alpha1.RolloutRestarting,
+			[]client.Object{one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadRestarting, ready)}, false},
+		{"healthy again after going back proves nothing", v1alpha1.RolloutRestarting,
+			[]client.Object{watched, one("b", candidateDigest, v1alpha1.RolloutRolledBack, v1alpha1.WorkloadHealthy, ready)}, false},
+		{"recovery leaves the patch", v1alpha1.RolloutRollingBack, []client.Object{watched}, true},
+		{"recovery needs a slot too", v1alpha1.RolloutRollingBack,
+			[]client.Object{one("a", otherDigest, v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting, nil)}, false},
+	} {
+		r := newController(t, tc.others...)
+		r.config.MaxConcurrentRestarts = 1
+		ro := rollout()
+		ro.Status.Phase = tc.phase
+		p := look(t, r, ro)
+		if got := p.restartAllowed("web"); p.err != nil || got != tc.want {
+			t.Errorf("%s: %v, %v", tc.name, got, p.err)
+		}
+		p.release()
+	}
+}
+
 // admit makes dry-run pod creates return image, or err.
 func admit(r *Controller, image string, err error) {
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
