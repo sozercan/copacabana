@@ -236,6 +236,108 @@ func TestRestartAllowedForSharedDeployment(t *testing.T) {
 	}
 }
 
+// A workload that is only being watched has no restart slot, but a patch has to prove itself before it goes further.
+func TestRestartSlotIsFreedWhenReady(t *testing.T) {
+	ready := new(metav1.Now())
+	one := func(name, patch string, phase v1alpha1.RolloutPhase, w v1alpha1.WorkloadPhase, since *metav1.Time) *v1alpha1.PatchRollout {
+		ro := rollout()
+		ro.Name, ro.Spec.Candidate.Digest, ro.Status.Phase = name, patch, phase
+		ro.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: name, UID: name, Phase: w, ReadySince: since}}
+		return ro
+	}
+	watched := one("watched", candidateDigest, v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting, ready)
+	healthy := one("healthy", candidateDigest, v1alpha1.RolloutSoaking, v1alpha1.WorkloadHealthy, ready)
+	recovering := one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadPending, nil)
+	recovering.Status.Restored = pinnedSrc
+	paused := recovering.DeepCopy()
+	paused.Namespace = "opted-out"
+	for _, tc := range []struct {
+		name   string
+		phase  v1alpha1.RolloutPhase
+		others []client.Object
+		want   bool
+	}{
+		{"another patch is watched", v1alpha1.RolloutRestarting,
+			[]client.Object{one("a", otherDigest, v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting, ready)}, true},
+		{"another patch isn't ready", v1alpha1.RolloutRestarting,
+			[]client.Object{one("a", otherDigest, v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting, nil)}, false},
+		{"this patch is unproven", v1alpha1.RolloutRestarting, []client.Object{watched}, false},
+		{"this patch was healthy", v1alpha1.RolloutRestarting, []client.Object{watched, healthy}, true},
+		{"this patch is being backed out", v1alpha1.RolloutRestarting,
+			[]client.Object{watched, healthy, one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadPending, nil)}, false},
+		{"this patch was backed out", v1alpha1.RolloutRestarting,
+			[]client.Object{watched, healthy, one("b", candidateDigest, v1alpha1.RolloutRolledBack, v1alpha1.WorkloadHealthy, ready)}, false},
+		{"a workload recovers from this patch", v1alpha1.RolloutRestarting,
+			[]client.Object{one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadRestarting, ready)}, false},
+		{"a workload just failed on this patch", v1alpha1.RolloutRestarting,
+			[]client.Object{one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadFailed, ready)}, false},
+		{"one that never got this patch", v1alpha1.RolloutRestarting,
+			[]client.Object{one("b", candidateDigest, v1alpha1.RolloutRollingBack, v1alpha1.WorkloadPending, nil)}, true},
+		{"a workload waits to recover from this patch", v1alpha1.RolloutRestarting, []client.Object{recovering}, false},
+		{"recovery is paused, maybe for good", v1alpha1.RolloutRestarting, []client.Object{paused, &corev1.Namespace{Name: "opted-out"}}, true},
+		{"healthy again after going back proves nothing", v1alpha1.RolloutRestarting,
+			[]client.Object{watched, one("b", candidateDigest, v1alpha1.RolloutRolledBack, v1alpha1.WorkloadHealthy, ready)}, false},
+		{"recovery leaves the patch", v1alpha1.RolloutRollingBack, []client.Object{watched}, true},
+		{"recovery needs a slot too", v1alpha1.RolloutRollingBack,
+			[]client.Object{one("a", otherDigest, v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting, nil)}, false},
+	} {
+		r := newController(t, tc.others...)
+		r.config.MaxConcurrentRestarts = 1
+		ro := rollout()
+		ro.Status.Phase = tc.phase
+		p := look(t, r, ro)
+		if got := p.restartAllowed("web"); p.err != nil || got != tc.want {
+			t.Errorf("%s: %v, %v", tc.name, got, p.err)
+		}
+		p.release()
+	}
+}
+
+// A Deployment that had no pods for part of the healthy period is done, but doesn't show that the patch works.
+func TestScaledToZeroProvesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after int32 // replicas early in the healthy period and at its end
+		want          bool  // whether the patch may go further
+	}{{"has pods", 1, 1, true}, {"scaled to zero", 0, 0, false}, {"scaled down", 1, 0, false}, {"scaled up", 0, 1, false}} {
+		c, ro := soaking(t, 1, 1, 0)
+		c.config.HealthyFor, c.config.MaxConcurrentRestarts = time.Minute, 1
+		ro.Status.Phase, ro.Status.Workloads[0].Phase = v1alpha1.RolloutRestarting, v1alpha1.WorkloadRestarting
+		scale := func(replicas int32) {
+			t.Helper()
+			var d appsv1.Deployment
+			if err := c.Get(t.Context(), client.ObjectKey{Namespace: "team", Name: "web"}, &d); err != nil {
+				t.Fatal(err)
+			}
+			metav1.SetMetaDataAnnotation(&d.Spec.Template.ObjectMeta, v1alpha1.AnnotationRestartedAt, restartT)
+			d.Spec.Replicas = &replicas
+			if err := c.Update(t.Context(), &d); err != nil {
+				t.Fatal(err)
+			}
+			d.Status = appsv1.DeploymentStatus{Replicas: replicas, UpdatedReplicas: replicas, AvailableReplicas: replicas, ObservedGeneration: d.Generation}
+			if err := c.Status().Update(t.Context(), &d); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w := &ro.Status.Workloads[0]
+		w.RestartedAt, w.ReadySince = restartT, new(metav1.Now())
+		scale(tc.before)
+		progress(t, c, ro, targetOf(ro.Spec.Candidate))
+		w.ReadySince = new(metav1.NewTime(ago(time.Hour)))
+		scale(tc.after)
+		if failed := progress(t, c, ro, targetOf(ro.Spec.Candidate)); failed != "" || w.Phase != v1alpha1.WorkloadHealthy {
+			t.Fatalf("%s: %s, %s (%s)", tc.name, failed, w.Phase, w.Message)
+		}
+		watched := rollout()
+		watched.Name, watched.Status.Phase = "watched", v1alpha1.RolloutRestarting
+		watched.Status.Workloads = []v1alpha1.RolloutWorkload{{Name: "w", UID: "w", Phase: v1alpha1.WorkloadRestarting, ReadySince: new(metav1.Now())}}
+		p := look(t, c, ro)
+		if got := p.trying([]v1alpha1.PatchRollout{*ro, *watched}) == 0; got != tc.want {
+			t.Errorf("%s: proven %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // admit makes dry-run pod creates return image, or err.
 func admit(r *Controller, image string, err error) {
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{

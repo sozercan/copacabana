@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -124,6 +125,8 @@ func (c *Client) Public(ctx context.Context, ref string) (bool, error) {
 // Resolved is a reference resolved to content.
 type Resolved struct {
 	Digest string
+	// At is when the registry said so.
+	At time.Time
 	// Platforms are the platform manifests that match the wanted platforms.
 	Platforms []v1alpha1.PlatformDigest
 	// Available lists every real platform in the source, wanted or not.
@@ -140,7 +143,7 @@ func (c *Client) Resolve(ctx context.Context, ref string, want []string) (*Resol
 	if err != nil {
 		return nil, err
 	}
-	out := &Resolved{Digest: desc.Digest.String()}
+	out := &Resolved{Digest: desc.Digest.String(), At: time.Now()}
 	for _, m := range manifests {
 		if m.Platform == nil || m.Platform.OS == "unknown" {
 			continue // attestation manifests and similar

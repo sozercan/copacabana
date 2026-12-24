@@ -240,6 +240,7 @@ func (r *rolloutPass) advance(w *v1alpha1.RolloutWorkload, want target) {
 	case teamDeployed(d, w): // don't fight it
 		set(w, v1alpha1.WorkloadSuperseded, "team deployed during the rollout")
 	default:
+		w.WithoutPods = withoutPods(d, w)
 		r.followRestart(d, w, want)
 	}
 }
@@ -260,30 +261,89 @@ func (r *rolloutPass) decideRestart(d *appsv1.Deployment, w *v1alpha1.RolloutWor
 	w.Generation, w.TemplateHash = d.Generation, templateHash(d)
 }
 
-// restartAllowed reports whether a workload can have one of the cluster-wide restart slots.
+// restartAllowed reports whether a workload can have one of the cluster-wide restart slots. A slot is held until the new
+// pods are ready, not while they're watched for HealthyFor, or each restart would hold up the whole cluster that long.
+//
+// Until a patch has stayed healthy somewhere, those that are watched count toward the limit for that patch, so that one
+// that crashes after a minute doesn't reach more workloads than that. Recovery leaves the patch and doesn't wait for it.
 //
 // A Deployment with several patched images belongs to several rollouts. They restart it one at a time, so a bad
 // patch fails its own rollout and not the others. Recovery doesn't wait: it's what fixes the Deployment.
 func (r *rolloutPass) restartAllowed(uid string) bool {
 	r.hold()
 	for _, from := range []client.Reader{r.Client, r.live} {
-		restarting, byAnother := map[string]bool{}, false
 		// The listed one of this rollout doesn't have what this pass decided so far.
-		for _, ro := range append(list[v1alpha1.PatchRolloutList](r.pass, from).Items, *r.ro) {
+		rollouts := append(list[v1alpha1.PatchRolloutList](r.pass, from).Items, *r.ro)
+		restarting, byAnother := map[string]bool{}, false
+		for _, ro := range rollouts {
 			another := client.ObjectKeyFromObject(&ro) != client.ObjectKeyFromObject(r.ro)
-			for _, w := range ro.Status.Workloads {
-				// A failed recovery can end with workloads still marked Restarting.
-				if w.Phase == v1alpha1.WorkloadRestarting && !ro.Status.Phase.Terminal() {
+			for _, w := range restartingWorkloads(&ro) {
+				if w.ReadySince == nil {
 					restarting[w.UID] = true
-					byAnother = byAnother || another && w.UID == uid
 				}
+				byAnother = byAnother || another && w.UID == uid
 			}
 		}
-		if byAnother && !r.recovering() || !restarting[uid] && len(restarting) >= r.config.MaxConcurrentRestarts {
+		if !restarting[uid] && len(restarting) >= r.config.MaxConcurrentRestarts {
+			return false
+		}
+		if !r.recovering() && (byAnother || r.trying(rollouts) >= r.config.MaxConcurrentRestarts) {
 			return false
 		}
 	}
 	return true
+}
+
+// restartingWorkloads returns the workloads that a rollout is restarting. A failed recovery can end with workloads still
+// marked Restarting.
+func restartingWorkloads(ro *v1alpha1.PatchRollout) []v1alpha1.RolloutWorkload {
+	if ro.Status.Phase.Terminal() {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(ro.Status.Workloads), func(w v1alpha1.RolloutWorkload) bool { return w.Phase != v1alpha1.WorkloadRestarting })
+}
+
+// exposed returns the workloads that may run a rollout's candidate and haven't stayed healthy on it. Until they have
+// recovered, those it broke count as well, or each of them would make room for the next.
+func (r *rolloutPass) exposed(ro *v1alpha1.PatchRollout) []v1alpha1.RolloutWorkload {
+	if ro.Status.Phase != v1alpha1.RolloutRollingBack {
+		return restartingWorkloads(ro)
+	}
+	var ns corev1.Namespace
+	if !r.get(&ns, "", ro.Namespace) || ns.Labels[v1alpha1.LabelNamespaceOptIn] != v1alpha1.OptInValue {
+		return nil // recovery is paused, maybe for good, and mustn't hold up the patch everywhere else
+	}
+	on := []v1alpha1.WorkloadPhase{v1alpha1.WorkloadRestarting, v1alpha1.WorkloadHealthy, v1alpha1.WorkloadFailed}
+	if ro.Status.Restored != "" { // see listForRecovery
+		on = []v1alpha1.WorkloadPhase{v1alpha1.WorkloadRestarting, v1alpha1.WorkloadPending}
+	}
+	return slices.DeleteFunc(slices.Clone(ro.Status.Workloads), func(w v1alpha1.RolloutWorkload) bool { return !slices.Contains(on, w.Phase) })
+}
+
+// trying returns how many workloads are exposed to this rollout's patch if it isn't known to work: none has stayed
+// healthy on it yet, or it was backed out somewhere. It returns 0 for a patch that is.
+func (r *rolloutPass) trying(rollouts []v1alpha1.PatchRollout) int {
+	workloads, healthy, backedOut := map[string]bool{}, false, false
+	for _, ro := range rollouts {
+		if ro.Spec.Candidate.Digest != r.candidate.Digest {
+			continue
+		}
+		backedOut = backedOut || slices.Contains([]v1alpha1.RolloutPhase{
+			v1alpha1.RolloutRollingBack, v1alpha1.RolloutRolledBack, v1alpha1.RolloutRecoveryFailed}, ro.Status.Phase)
+		for _, w := range r.exposed(&ro) {
+			workloads[w.UID] = true
+		}
+		healthy = healthy || slices.ContainsFunc(ro.Status.Workloads, func(w v1alpha1.RolloutWorkload) bool { return w.Phase == v1alpha1.WorkloadHealthy && !w.WithoutPods })
+	}
+	if healthy && !backedOut {
+		return 0
+	}
+	return len(workloads)
+}
+
+// withoutPods reports whether a Deployment is scaled to zero, or was since its workload became ready.
+func withoutPods(d *appsv1.Deployment, w *v1alpha1.RolloutWorkload) bool {
+	return replicas(d) == 0 || w.WithoutPods && w.ReadySince != nil
 }
 
 // followRestart writes a decided restart to the Deployment, and then watches its new pods become and stay healthy.

@@ -24,7 +24,7 @@ while :; do
   read r s t <<<$(echo "$json" | python3 -c '
 import json,sys
 items=json.load(sys.stdin)["items"]
-restarting=sum(1 for i in items for w in i.get("status",{}).get("workloads",[]) if w.get("phase")=="Restarting")
+restarting=sum(1 for i in items for w in i.get("status",{}).get("workloads",[]) if w.get("phase")=="Restarting" and not w.get("readySince"))
 names={"t-s%d" % i for i in range(1, int(sys.argv[1]) + 1)}
 mine=[i for i in items if i["metadata"]["namespace"] in names]
 done=sum(1 for i in mine if i.get("status",{}).get("phase") in ("Succeeded","RolledBack","RecoveryFailed"))

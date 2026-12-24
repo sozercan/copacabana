@@ -7,6 +7,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -29,6 +30,9 @@ const gapNoPlatforms = "source has none of the required platforms"
 
 // exactTagInterval is how long a decision that a short tag is exact, or isn't, is kept.
 const exactTagInterval = time.Hour
+
+// maxLookups is how many images are looked up in registries at once. Most of the time goes to waiting for answers.
+const maxLookups = 16
 
 // workload is a workload of any kind the inventory understands, and its pod template.
 type workload struct {
@@ -132,14 +136,16 @@ func (c *Controller) reconcileInventory(ctx context.Context, _ reconcile.Request
 // the SourceImages.
 func (p *pass) sourcesInUse() map[string]*source {
 	sources := map[string]*source{}
-	for name, r := range p.referencesInUse() {
-		resolved, problem, err := p.resolvePublic(name, r.image.Repository)
+	used := p.referencesInUse()
+	found := p.lookUp(used)
+	for name, r := range used {
+		resolved, err := found[name].resolved, found[name].err
 		if err != nil {
 			// Tell the team: an image the controller can't read (private registry without credentials, rate limit,
 			// typo) is never patched, and nothing else would say so.
 			p.log("skipping image", "reference", name, "reason", err.Error())
 			for _, o := range r.objects {
-				p.warn(o, problem, "Inventory", "%s won't be patched: %v", name, err)
+				p.warn(o, found[name].problem, "Inventory", "%s won't be patched: %v", name, err)
 			}
 			continue
 		}
@@ -148,14 +154,44 @@ func (p *pass) sourcesInUse() map[string]*source {
 			sources[key] = &source{repository: r.image.Repository, resolved: *resolved}
 		}
 		s := sources[key]
+		if resolved.At.After(s.resolved.At) {
+			s.resolved.At = resolved.At
+		}
 		s.workloads = append(s.workloads, r.workloads...)
-		if imageref.FloatingTag(r.image) && !p.isExact(r.image) {
+		if found[name].floating {
 			s.floating = append(s.floating, name)
 		} else {
 			s.references = append(s.references, name)
 		}
 	}
 	return sources
+}
+
+// lookup is what registries say about a reference, or an event reason and an error if it can't be patched.
+type lookup struct {
+	resolved *registry.Resolved
+	floating bool
+	problem  string
+	err      error
+}
+
+// lookUp looks references up, several at once.
+func (p *pass) lookUp(used map[string]*reference) map[string]*lookup {
+	found := map[string]*lookup{}
+	var running sync.WaitGroup
+	slots := make(chan struct{}, maxLookups)
+	for name, r := range used {
+		l := &lookup{}
+		found[name] = l
+		slots <- struct{}{}
+		running.Go(func() {
+			defer func() { <-slots }()
+			l.resolved, l.problem, l.err = p.resolvePublic(name, r.image.Repository)
+			l.floating = l.err == nil && imageref.FloatingTag(r.image) && !p.isExact(r.image)
+		})
+	}
+	running.Wait()
+	return found
 }
 
 // referencesInUse returns the images that opted-in workloads in opted-in namespaces ask for, by canonical reference.
@@ -234,7 +270,7 @@ func (p *pass) recordSource(si *v1alpha1.SourceImage, name string, s *source) {
 		si.Spec.Platforms = s.resolved.Platforms
 		p.patch(si, before)
 	}
-	before := client.MergeFrom(si.DeepCopy())
+	before := si.DeepCopy()
 	slices.Sort(s.references)
 	slices.Sort(s.floating)
 	slices.SortFunc(s.workloads, func(a, b v1alpha1.WorkloadRef) int {
@@ -254,7 +290,10 @@ func (p *pass) recordSource(si *v1alpha1.SourceImage, name string, s *source) {
 		si.Status.Gap = ""
 	}
 	if !unused {
-		si.Status.LastResolved = new(metav1.Now())
+		si.Status.LastResolved = new(metav1.NewTime(s.resolved.At).Rfc3339Copy()) // as precise as it's saved
 	}
-	p.do(func() error { return p.Status().Patch(p.ctx, si, before) })
+	// Any Deployment in the cluster triggers this, and each write has the source's patches verified again.
+	if !equality.Semantic.DeepEqual(before.Status, si.Status) {
+		p.do(func() error { return p.Status().Patch(p.ctx, si, client.MergeFrom(before)) })
+	}
 }
