@@ -71,6 +71,7 @@ func run() error {
 	}
 	mgr, err := ctrl.NewManager(kubeconfig, ctrl.Options{
 		Scheme:                 scheme,
+		Cache:                  cfg.CacheOptions(),
 		Metrics:                metricsserver.Options{BindAddress: *metrics},
 		HealthProbeBindAddress: *probes,
 		LeaderElection:         *leader,

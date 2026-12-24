@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -16,10 +17,12 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -143,9 +146,10 @@ type Controller struct {
 	recheck  func(ctx context.Context, patch v1alpha1.PatchRef, sourceDigest string, platforms []v1alpha1.PlatformDigest) error
 	starting sync.Mutex // see pass.hold
 
-	resolved memo[*registry.Resolved]
-	public   memo[bool]
-	exact    memo[bool]
+	resolved  *memo[*registry.Resolved]
+	public    *memo[bool]
+	exact     *memo[bool]
+	builtFrom *memo[string] // see isForAnother
 }
 
 // New returns a controller.
@@ -155,9 +159,25 @@ func New(c client.Client, live client.Reader, cfg *Config, reg *registry.Client,
 		resolved: newMemo[*registry.Resolved](cfg.ResolveInterval, cfg.ResolveInterval),
 		public:   newMemo[bool](cfg.ResolveInterval, cfg.ResolveInterval),
 		exact:    newMemo[bool](exactTagInterval, cfg.ResolveInterval),
+		// A failure isn't kept, so that a lookup that ran out of time goes on where it stopped.
+		builtFrom: newMemo[string](builtFromInterval, 0),
 	}
 	out.recheck = out.recheckPatch
 	return out
+}
+
+// CacheOptions returns what the controller keeps in memory. That's every object of the kinds it watches, but of pods,
+// which are by far the most, only those it looks at: opted-in ones, and those of its own Jobs.
+func (c *Config) CacheOptions() cache.Options {
+	optedIn := labels.SelectorFromSet(labels.Set{v1alpha1.LabelWorkloadOptIn: v1alpha1.OptInValue})
+	return cache.Options{
+		DefaultTransform: cache.TransformStripManagedFields(),
+		ByObject: map[client.Object]cache.ByObject{&corev1.Pod{}: {Namespaces: map[string]cache.Config{
+			cache.AllNamespaces: {LabelSelector: optedIn},
+			c.BuilderNamespace:  {},
+			c.VerifierNamespace: {},
+		}}},
+	}
 }
 
 // SetupWithManager registers what the configured mode needs.
@@ -231,9 +251,11 @@ func workers(n int) controller.Options {
 
 // memo remembers the results of slow lookups by key.
 type memo[V any] struct {
-	mu         *sync.Mutex   // for entries; not held during a lookup
 	ttl, retry time.Duration // how long a result and a failure are kept
-	entries    map[string]remembered[V]
+
+	mu      sync.Mutex // for what follows; not held during a lookup
+	entries map[string]remembered[V]
+	swept   time.Time
 }
 
 type remembered[V any] struct {
@@ -242,12 +264,12 @@ type remembered[V any] struct {
 	expires time.Time
 }
 
-func newMemo[V any](ttl, retry time.Duration) memo[V] {
-	return memo[V]{mu: &sync.Mutex{}, ttl: ttl, retry: retry, entries: map[string]remembered[V]{}}
+func newMemo[V any](ttl, retry time.Duration) *memo[V] {
+	return &memo[V]{ttl: ttl, retry: retry, entries: map[string]remembered[V]{}, swept: time.Now().Add(-ttl)}
 }
 
 // get looks key up again if what's remembered has expired. When that fails, it returns the last value with the error.
-func (m memo[V]) get(ctx context.Context, key string, lookUp func(context.Context) (V, error)) (V, error) {
+func (m *memo[V]) get(ctx context.Context, key string, lookUp func(context.Context) (V, error)) (V, error) {
 	m.mu.Lock()
 	last := m.entries[key]
 	m.mu.Unlock()
@@ -264,6 +286,11 @@ func (m memo[V]) get(ctx context.Context, key string, lookUp func(context.Contex
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.entries[key] = next
+	// What's still in use was looked up again soon after it expired, even if that failed.
+	if unused := time.Now().Add(-m.ttl); !m.swept.After(unused) {
+		maps.DeleteFunc(m.entries, func(_ string, e remembered[V]) bool { return e.expires.Before(unused) })
+		m.swept = time.Now()
+	}
 	return next.value, next.err
 }
 

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,11 +51,20 @@ type catalogFixture struct {
 	cat  *Controller
 	repo string
 	key  ed25519.PrivateKey
+
+	count func(*http.Request) // sees every request, if set
 }
 
 func newCatalogFixture(t *testing.T) *catalogFixture {
 	t.Helper()
-	srv := httptest.NewServer(referrersArtifactType(ggcrregistry.New(ggcrregistry.WithReferrersSupport(true), ggcrregistry.Logger(log.New(io.Discard, "", 0)))))
+	f := &catalogFixture{}
+	store := referrersArtifactType(ggcrregistry.New(ggcrregistry.WithReferrersSupport(true), ggcrregistry.Logger(log.New(io.Discard, "", 0))))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.count != nil {
+			f.count(r)
+		}
+		store.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	host := strings.TrimPrefix(srv.URL, "http://")
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -63,11 +73,12 @@ func newCatalogFixture(t *testing.T) *catalogFixture {
 	}
 	cfg := &Config{PatchedPrefix: host + "/patched", Platforms: []string{"linux/amd64"}, PublicKey: pub}
 	reg := registry.New(host)
-	return &catalogFixture{
+	*f = catalogFixture{
 		t: t, ctx: context.Background(), reg: reg, key: priv,
 		cat:  New(nil, nil, cfg, reg, events.NewFakeRecorder(100)),
 		repo: cfg.patchedRepository(catalogSourceRepo),
 	}
+	return f
 }
 
 // referrersArtifactType works around go-containerregistry's test registry, which reports a referrer's config
@@ -196,6 +207,34 @@ func TestCatalogFindsPatchUnderAnotherName(t *testing.T) {
 	}
 	if ref, err := byDigest(catalogPlatformSrc); err != nil || ref != nil {
 		t.Fatalf("another source got %+v, %v", ref, err)
+	}
+}
+
+// A source without a patch doesn't read every other source's patches again each time, but sees its own as soon as it's there.
+func TestCatalogRemembersOtherSources(t *testing.T) {
+	f := newCatalogFixture(t)
+	for i := range 5 {
+		f.publish(i + 1)
+	}
+	var reads atomic.Int32
+	f.count = func(r *http.Request) {
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			reads.Add(1)
+		}
+	}
+	other := catalogSourceRepo + ":1.26.0"
+	for i, want := range []int32{10, 0} { // asked what it's for, and then checked, the first time
+		reads.Store(0)
+		if ref, err := f.latestOf(catalogPlatformSrc, other); ref != nil || err != nil || reads.Load() > want {
+			t.Errorf("pass %d: %+v, %v after %d reads, want at most %d", i, ref, err, reads.Load(), want)
+		}
+	}
+	if ref, err := f.latestOf(catalogSourceDigest, other); err != nil || ref == nil || ref.Revision != 5 {
+		t.Errorf("the source they are for: %+v, %v", ref, err)
+	}
+	digest := f.publish(6)
+	if ref, err := f.latest(); err != nil || ref == nil || ref.Digest != digest {
+		t.Errorf("new patch: %+v, %v", ref, err)
 	}
 }
 

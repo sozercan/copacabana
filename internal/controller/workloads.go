@@ -152,14 +152,26 @@ func replicas(d *appsv1.Deployment) int32 {
 	return *d.Spec.Replicas
 }
 
-// podsOf lists a Deployment's pods.
+// podsOf lists a Deployment's pods. The cache only has those with the opt-in label, see CacheOptions. A pod can lose it and
+// go on running the patch, so if the Deployment has more pods than the cache shows, this asks the API server.
 func (r *rolloutPass) podsOf(d *appsv1.Deployment) []corev1.Pod {
 	var selector labels.Selector
 	r.do(func() (err error) {
 		selector, err = metav1.LabelSelectorAsSelector(d.Spec.Selector)
 		return err
 	})
-	return list[corev1.PodList](r.pass, r.Client, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}).Items
+	pods := list[corev1.PodList](r.pass, r.Client, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}).Items
+	running := 0
+	for _, pod := range pods {
+		owner := metav1.GetControllerOf(&pod) // other pods can match the selector too, such as a Job's
+		if owner != nil && owner.Kind == "ReplicaSet" && pod.DeletionTimestamp == nil && pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded {
+			running++
+		}
+	}
+	if running >= int(d.Status.Replicas) {
+		return pods
+	}
+	return list[corev1.PodList](r.pass, r.live, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}).Items
 }
 
 // ranCandidate reports whether any pod of a workload was admitted with the candidate.
@@ -272,12 +284,11 @@ func (r *rolloutPass) decideRestart(d *appsv1.Deployment, w *v1alpha1.RolloutWor
 func (r *rolloutPass) restartAllowed(uid string) bool {
 	r.hold()
 	for _, from := range []client.Reader{r.Client, r.live} {
-		// The listed one of this rollout doesn't have what this pass decided so far.
-		rollouts := append(list[v1alpha1.PatchRolloutList](r.pass, from).Items, *r.ro)
+		rollouts := r.everyRollout(from)
 		restarting, byAnother := map[string]bool{}, false
 		for _, ro := range rollouts {
-			another := client.ObjectKeyFromObject(&ro) != client.ObjectKeyFromObject(r.ro)
-			for _, w := range restartingWorkloads(&ro) {
+			another := ro.Namespace != r.ro.Namespace || ro.Name != r.ro.Name
+			for _, w := range restartingWorkloads(ro) {
 				if w.ReadySince == nil {
 					restarting[w.UID] = true
 				}
@@ -294,13 +305,33 @@ func (r *rolloutPass) restartAllowed(uid string) bool {
 	return true
 }
 
+// everyRollout returns the cluster's rollouts, and this one as well, because the listed one doesn't have what this pass
+// decided so far. Every waiting rollout looks at them every few seconds, so they aren't copies: don't change them.
+func (r *rolloutPass) everyRollout(from client.Reader) []*v1alpha1.PatchRollout {
+	listed := list[v1alpha1.PatchRolloutList](r.pass, from, client.UnsafeDisableDeepCopy).Items
+	out := []*v1alpha1.PatchRollout{r.ro}
+	for i := range listed {
+		out = append(out, &listed[i])
+	}
+	return out
+}
+
 // restartingWorkloads returns the workloads that a rollout is restarting. A failed recovery can end with workloads still
 // marked Restarting.
 func restartingWorkloads(ro *v1alpha1.PatchRollout) []v1alpha1.RolloutWorkload {
 	if ro.Status.Phase.Terminal() {
 		return nil
 	}
-	return slices.DeleteFunc(slices.Clone(ro.Status.Workloads), func(w v1alpha1.RolloutWorkload) bool { return w.Phase != v1alpha1.WorkloadRestarting })
+	return inPhase(ro, v1alpha1.WorkloadRestarting)
+}
+
+func inPhase(ro *v1alpha1.PatchRollout, phases ...v1alpha1.WorkloadPhase) (out []v1alpha1.RolloutWorkload) {
+	for i := range ro.Status.Workloads {
+		if slices.Contains(phases, ro.Status.Workloads[i].Phase) {
+			out = append(out, ro.Status.Workloads[i])
+		}
+	}
+	return out
 }
 
 // exposed returns the workloads that may run a rollout's candidate and haven't stayed healthy on it. Until they have
@@ -313,16 +344,15 @@ func (r *rolloutPass) exposed(ro *v1alpha1.PatchRollout) []v1alpha1.RolloutWorkl
 	if !r.get(&ns, "", ro.Namespace) || ns.Labels[v1alpha1.LabelNamespaceOptIn] != v1alpha1.OptInValue {
 		return nil // recovery is paused, maybe for good, and mustn't hold up the patch everywhere else
 	}
-	on := []v1alpha1.WorkloadPhase{v1alpha1.WorkloadRestarting, v1alpha1.WorkloadHealthy, v1alpha1.WorkloadFailed}
 	if ro.Status.Restored != "" { // see listForRecovery
-		on = []v1alpha1.WorkloadPhase{v1alpha1.WorkloadRestarting, v1alpha1.WorkloadPending}
+		return inPhase(ro, v1alpha1.WorkloadRestarting, v1alpha1.WorkloadPending)
 	}
-	return slices.DeleteFunc(slices.Clone(ro.Status.Workloads), func(w v1alpha1.RolloutWorkload) bool { return !slices.Contains(on, w.Phase) })
+	return inPhase(ro, v1alpha1.WorkloadRestarting, v1alpha1.WorkloadHealthy, v1alpha1.WorkloadFailed)
 }
 
 // trying returns how many workloads are exposed to this rollout's patch if it isn't known to work: none has stayed
 // healthy on it yet, or it was backed out somewhere. It returns 0 for a patch that is.
-func (r *rolloutPass) trying(rollouts []v1alpha1.PatchRollout) int {
+func (r *rolloutPass) trying(rollouts []*v1alpha1.PatchRollout) int {
 	workloads, healthy, backedOut := map[string]bool{}, false, false
 	for _, ro := range rollouts {
 		if ro.Spec.Candidate.Digest != r.candidate.Digest {
@@ -330,7 +360,7 @@ func (r *rolloutPass) trying(rollouts []v1alpha1.PatchRollout) int {
 		}
 		backedOut = backedOut || slices.Contains([]v1alpha1.RolloutPhase{
 			v1alpha1.RolloutRollingBack, v1alpha1.RolloutRolledBack, v1alpha1.RolloutRecoveryFailed}, ro.Status.Phase)
-		for _, w := range r.exposed(&ro) {
+		for _, w := range r.exposed(ro) {
 			workloads[w.UID] = true
 		}
 		healthy = healthy || slices.ContainsFunc(ro.Status.Workloads, func(w v1alpha1.RolloutWorkload) bool { return w.Phase == v1alpha1.WorkloadHealthy && !w.WithoutPods })
